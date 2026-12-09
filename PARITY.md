@@ -38,6 +38,7 @@ the source wins.
 | Prompt capture on save | ✅ | `capture_prompt` (default true): the prompt `mem_save_prompt` recorded for the session and project, kept once |
 | Owner assertions | ✅ | `mem_update`/`mem_delete` require `expected_project`, checked in the write's transaction |
 | Windows | ✅ | `winsqlite3`, console raw mode, `PATHEXT` lookup of agent CLIs, Ctrl+Break for `--watch`; `tui_smoke.py` needs a POSIX pty |
+| Local time | ✅ | `util.FormatLocal`: `ENGRAM_TIMEZONE`, else the system zone (Odin `core:time/timezone`), in the CLI's `get`, `session get`, `timeline` and prompt listings |
 
 ## Deferred / not yet ported
 
@@ -50,7 +51,6 @@ the source wins.
 | `doctor` repair | Read-only doctor only; repair operations deferred |
 | Full legacy migration matrix | Core additive columns only; Go migration branches are not all reproduced |
 | Unicode NFC project names | No normalization tables in Odin stdlib; a pure-Odin table can be added later |
-| Local-time formatting | CLI prints stored SQLite timestamps; Go uses `timeutil.FormatLocal` |
 
 ## Deliberate differences
 

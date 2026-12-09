@@ -191,6 +191,14 @@ def main() -> int:
         assert "Failed to delete memory: expected_project does not match observation owner" in tool_text(owned[4]), owned[4]
         assert tool_text(owned[5]) == "Memory #%d soft-deleted" % cache_id, owned[5]
 
+        # The CLI shows stored UTC timestamps in ENGRAM_TIMEZONE, as engram's timeutil.FormatLocal does.
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            first_id, stored = db.execute("select id, created_at from observations where deleted_at is null order by id limit 1").fetchone()
+        import datetime as _dt
+        tokyo = (_dt.datetime.strptime(stored, "%Y-%m-%d %H:%M:%S") + _dt.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S")
+        shown = run(binary, data_dir, "get", str(first_id), extra_env={"ENGRAM_TIMEZONE": "Asia/Tokyo"})
+        assert "created: " + tokyo in shown, (tokyo, shown)
+
         # Soft delete hides from search, hard delete removes the row.
         run(binary, data_dir, "delete", "2")
         out = run(binary, data_dir, "search", "Dedupe test")

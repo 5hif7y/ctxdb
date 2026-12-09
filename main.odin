@@ -13,6 +13,7 @@ import "obsidian"
 import "server"
 import "setup"
 import "store"
+import "util"
 import "sync"
 import "tui"
 
@@ -378,7 +379,7 @@ run_get :: proc(args: []string) {
 	}
 	fmt.printf("#%d [%s] %s\n", obs.id, obs.type, obs.title)
 	fmt.printf("session: %s | project: %s | scope: %s | topic: %s\n", obs.session_id, obs.project, obs.scope, obs.topic_key)
-	fmt.printf("created: %s | updated: %s | revisions: %d | duplicates: %d\n\n", obs.created_at, obs.updated_at, obs.revision_count, obs.duplicate_count)
+	fmt.printf("created: %s | updated: %s | revisions: %d | duplicates: %d\n\n", util.FormatLocal(obs.created_at), util.FormatLocal(obs.updated_at), obs.revision_count, obs.duplicate_count)
 	fmt.println(obs.content)
 }
 
@@ -466,7 +467,7 @@ run_timeline :: proc(args: []string) {
 	defer delete(result.before)
 	defer delete(result.after)
 	if session, session_ok := result.session_info.?; session_ok {
-		fmt.printf("Session: %s (%s)\n", session.project, session.started_at)
+		fmt.printf("Session: %s (%s)\n", session.project, util.FormatLocal(session.started_at))
 		fmt.printf("Total observations in session: %d\n\n", result.total_in_range)
 	}
 	if len(result.before) > 0 {
@@ -478,7 +479,7 @@ run_timeline :: proc(args: []string) {
 	}
 	fmt.printf(">>> #%d [%s] %s <<<\n", result.focus.id, result.focus.type, result.focus.title)
 	fmt.printf("    %s\n", preview_content(result.focus.content, 500))
-	fmt.printf("    %s\n\n", result.focus.created_at)
+	fmt.printf("    %s\n\n", util.FormatLocal(result.focus.created_at))
 	if len(result.after) > 0 {
 		fmt.println("─── After ───")
 		for entry in result.after {
@@ -1295,7 +1296,7 @@ run_prompt :: proc(args: []string) {
 			return
 		}
 		for p in prompts {
-			fmt.printf("#%d [%s] %s\n%s\n\n", p.id, p.project, p.created_at, p.content)
+			fmt.printf("#%d [%s] %s\n%s\n\n", p.id, p.project, util.FormatLocal(p.created_at), p.content)
 		}
 	case:
 		fail("usage: ctxdb prompt save|search ...")
