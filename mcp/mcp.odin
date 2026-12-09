@@ -210,6 +210,7 @@ tool_list :: proc() -> [dynamic]Tool {
 			"topic_key" = str_prop("Topic key for upserts (e.g. architecture/auth-model)"),
 			"project" = str_prop("Explicit project name"),
 			"operation_id" = str_prop("Optional replay-safe operation id"),
+			"capture_prompt" = bool_prop("Automatically capture the current user prompt when available. Omission defaults to true; false skips capture for automated saves. If present, must be a boolean; other values return capture_prompt must be a boolean before project resolution or writes."),
 		}, []string{"title"}),
 	})
 	append(&tools, Tool{
@@ -675,6 +676,16 @@ handle_save :: proc(s: ^store.STORE, default_project: string, id: json.Value, ar
 		write_tool_error(id, store.ERR_TITLE_REQUIRED)
 		return
 	}
+	// capture_prompt: omitted is true; anything but a boolean is refused before project resolution or writes.
+	capture_prompt := true
+	if value, present := args["capture_prompt"]; present {
+		option, is_bool := value.(json.Boolean)
+		if !is_bool {
+			write_tool_error(id, "capture_prompt must be a boolean")
+			return
+		}
+		capture_prompt = bool(option)
+	}
 	project_name, err := resolve_project_arg(s, default_project, args)
 	if err != "" {
 		write_tool_error(id, err)
@@ -706,6 +717,15 @@ handle_save :: proc(s: ^store.STORE, default_project: string, id: json.Value, ar
 	if aerr != "" {
 		write_tool_error(id, aerr)
 		return
+	}
+	// The prompt mem_save_prompt last recorded for this session and project, kept as a prompt of its own unless the
+	// session already has it; a failure does not fail the save (engram CapturePromptForSave).
+	if capture_prompt {
+		if current, known := current_prompts[session_id]; known && current.project == project_name && current.content != "" {
+			if _, _, perr := store.AddPromptIfMissing(s, store.AddPromptParams{session_id = session_id, content = current.content, project = project_name}); perr != "" {
+				fmt.eprintfln("ctxdb: auto prompt capture error (non-fatal): %s", perr)
+			}
+		}
 	}
 	prefix := "Memory saved"
 	if result.replayed {
@@ -830,6 +850,24 @@ handle_session_summary :: proc(s: ^store.STORE, default_project: string, id: jso
 	write_tool_result(id, fmt.tprintf("Session finalized: #%d", result.id))
 }
 
+// The latest prompt mem_save_prompt saw for each session, with its project (engram SessionActivity.RecordPrompt): what
+// a later mem_save of the same session and project captures. It lives as long as the server.
+Current_Prompt :: struct {
+	project, content: string,
+}
+current_prompts: map[string]Current_Prompt
+
+record_current_prompt :: proc(session_id, project, content: string) {
+	current := Current_Prompt{strings.clone(project), strings.clone(content)}
+	if old, had := current_prompts[session_id]; had {
+		delete(old.project)
+		delete(old.content)
+		current_prompts[session_id] = current
+		return
+	}
+	current_prompts[strings.clone(session_id)] = current
+}
+
 handle_save_prompt :: proc(s: ^store.STORE, default_project: string, id: json.Value, args: json.Object) {
 	project_name, err := resolve_project_arg(s, default_project, args)
 	if err != "" {
@@ -846,6 +884,7 @@ handle_save_prompt :: proc(s: ^store.STORE, default_project: string, id: json.Va
 		write_tool_error(id, perr)
 		return
 	}
+	record_current_prompt(arg_string(args, "session_id"), project_name, arg_string(args, "content"))
 	write_tool_result(id, fmt.tprintf("Prompt saved: #%d", prompt_id))
 }
 

@@ -155,6 +155,24 @@ def main() -> int:
         assert "Auth middleware" in tool_text(responses[2])
         assert "JWT auth" in tool_text(responses[3])
 
+        # mem_save captures the prompt mem_save_prompt last recorded for its session and project, once; a
+        # capture_prompt that is not a boolean is refused before any write (engram CapturePromptForSave).
+        def call(n, name, arguments):
+            return {"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        captured = mcp(binary, data_dir, [
+            call(1, "mem_session_start", {"id": "capture-session", "project": "ctxdb"}),
+            call(2, "mem_save_prompt", {"session_id": "capture-session", "content": "why does the cache miss?", "project": "ctxdb"}),
+            call(3, "mem_save", {"session_id": "capture-session", "title": "Cache miss", "content": "keys differ by case", "project": "ctxdb"}),
+            call(4, "mem_save", {"session_id": "capture-session", "title": "Cache miss 2", "content": "and by locale", "project": "ctxdb"}),
+            call(5, "mem_save", {"session_id": "capture-session", "title": "Bad", "content": "x", "capture_prompt": "yes", "project": "ctxdb"}),
+        ])
+        assert "capture_prompt must be a boolean" in tool_text(captured[4]), captured[4]
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            kept = db.execute("select count(*) from user_prompts where session_id = 'capture-session' and content = 'why does the cache miss?'").fetchone()[0]
+            bad = db.execute("select count(*) from observations where title = 'Bad'").fetchone()[0]
+        assert kept == 1, kept
+        assert bad == 0, bad
+
         # Soft delete hides from search, hard delete removes the row.
         run(binary, data_dir, "delete", "2")
         out = run(binary, data_dir, "search", "Dedupe test")
