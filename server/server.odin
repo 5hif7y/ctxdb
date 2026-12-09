@@ -15,6 +15,7 @@ import "core:strings"
 import "../llm"
 import "../project"
 import "../store"
+import "../util"
 
 cat :: proc(parts: ..string) -> string {
 	return strings.concatenate(parts)
@@ -313,7 +314,24 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		}
 		return json_ok(struct{ ctx_text: string `json:"context"` }{ctx_text = text})
 	case path == "/timeline" && req.method == "GET":
-		result, err := store.Timeline(s, parse_id(query_string(req, "id")), query_int(req, "before", 5), query_int(req, "after", 5))
+		// engram handleTimeline: observation_id, and the focus must be in the resolved project.
+		raw_id := query_string(req, "observation_id")
+		if raw_id == "" {
+			return json_error(400, "observation_id parameter is required")
+		}
+		observation_id, id_ok := strconv.parse_i64(raw_id)
+		if !id_ok {
+			return json_error(400, "invalid observation_id")
+		}
+		project_name, _ := util.NormalizeProject(query_project(s, req, default_project))
+		focus, ferr := store.GetObservation(s, observation_id)
+		if ferr != "" {
+			return json_error(404, "observation not found")
+		}
+		if project_name != "" && !strings.equal_fold(strings.trim_space(focus.project), project_name) {
+			return json_error(404, "observation not found in resolved project")
+		}
+		result, err := store.Timeline(s, observation_id, query_int(req, "before", 5), query_int(req, "after", 5))
 		if err != "" {
 			return json_error(404, err)
 		}

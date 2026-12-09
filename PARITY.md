@@ -35,7 +35,7 @@ the source wins.
 | Stats / projects | ✅ | global and per-project counts |
 | Pin / review / delete | ✅ | soft/hard delete, review list and mark-reviewed |
 | CLI | ✅ subset | see README |
-| MCP stdio | ⚠️ | 27 tools, newline JSON-RPC; argument names differ in `mem_session_summary`, `mem_timeline`, `mem_consolidate`, `mem_save_prompt`; no project envelope, structured errors or context budgets (tasks 1, 4, 7) |
+| MCP stdio | ⚠️ | 27 tools, newline JSON-RPC; `mem_session_summary`, `mem_save_prompt`, `mem_timeline` and `mem_consolidate` take engram's arguments and answer in its forms; no project envelope, structured errors (other than `mem_consolidate`'s) or context budgets (tasks 4, 7) |
 | Prompt capture on save | ✅ | `capture_prompt` (default true): the prompt `mem_save_prompt` recorded for the session and project, kept once |
 | Owner assertions | ✅ | `mem_update`/`mem_delete` require `expected_project`, checked in the write's transaction |
 | Windows | ✅ | `winsqlite3`, console raw mode, `PATHEXT` lookup of agent CLIs, Ctrl+Break for `--watch`; `tui_smoke.py` needs a POSIX pty |
@@ -58,8 +58,7 @@ the source wins.
 - SQLite is linked from the **system** library (`system:sqlite3`) instead of a
   vendored Go driver.
 - MCP results may wrap full observations in an `{"observation": …, "state": …}`
-  object where the Go server returns a flatter shape. Tool names match; several
-  argument contracts do not yet (task 1).
+  object where the Go server returns a flatter shape. Tool names match.
 - Conflict scan uses local FTS similarity unless `--semantic` is set; the
   semantic path shells out to an external agent CLI.
 - The Obsidian exporter does not compare physical file identities (Go `os.SameFile`) before
@@ -80,7 +79,7 @@ the source wins.
 Measured against engram on 2026-12-09; cloud, Postgres, auth and marketplace installers are out of scope.
 Sizes: S under 50 lines, M 50-200, L over 200. In order of impact for a local user.
 
-1. **MCP argument contracts** (S-M each): `mem_session_summary` takes `content` (session optional, does not
+1. ~~**MCP argument contracts**~~ — done: summary, prompt, timeline (MCP and HTTP) and consolidate as engram (S-M each): `mem_session_summary` takes `content` (session optional, does not
    end it); `mem_timeline` takes `observation_id` and `project` (and HTTP `/timeline`); `mem_consolidate`
    takes `ids_to_delete`, `new_title`, `new_content`, `expected_project`, `confirm`, `fingerprint` and returns
    `{status, plan, survivor, soft_deleted_ids}`; `mem_save_prompt` has `session_id` optional, `directory`/`cwd`.

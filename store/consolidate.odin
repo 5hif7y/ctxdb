@@ -37,11 +37,16 @@ Consolidate_Plan :: struct {
 	fingerprint: string             `json:"fingerprint"`,
 }
 
+ERR_CONSOLIDATE_FINGERPRINT_MISMATCH :: "consolidate sources changed since plan; re-plan required"
+
 Consolidate_Params :: struct {
 	ids:         []i64,
 	overrides:   Consolidate_Overrides,
 	confirm:     bool,
 	fingerprint: string,
+	// The owner every source must have, asserted by the caller (engram ConsolidateParams.ExpectedProject); nil
+	// keeps the unscoped API.
+	expected_project: Maybe(string),
 }
 
 Consolidate_Result :: struct {
@@ -185,15 +190,26 @@ build_consolidation_plan :: proc(s: ^STORE, ids: []i64, overrides: Consolidate_O
 
 // ConsolidateObservations previews (confirm=false) or applies a merge.
 ConsolidateObservations :: proc(s: ^STORE, p: Consolidate_Params) -> (Consolidate_Result, string) {
+	expected := ""
+	if asserted, has := p.expected_project.?; has {
+		owner, verr := ValidateExpectedProject(asserted)
+		if verr != "" {
+			return {}, verr
+		}
+		expected = owner
+	}
 	plan, err := build_consolidation_plan(s, p.ids, p.overrides)
 	if err != "" {
 		return {}, err
+	}
+	if expected != "" && plan.project != expected {
+		return {}, ERR_OBSERVATION_PROJECT_MISMATCH
 	}
 	if !p.confirm {
 		return Consolidate_Result{plan = plan^}, ""
 	}
 	if p.fingerprint != plan.fingerprint {
-		return Consolidate_Result{plan = plan^}, "consolidate sources changed since plan; re-plan required"
+		return Consolidate_Result{plan = plan^}, ERR_CONSOLIDATE_FINGERPRINT_MISMATCH
 	}
 
 	if terr := sqlite.exec(s.db, "BEGIN IMMEDIATE"); terr != "" {
@@ -205,9 +221,13 @@ ConsolidateObservations :: proc(s: ^STORE, p: Consolidate_Params) -> (Consolidat
 		_ = sqlite.exec(s.db, "ROLLBACK")
 		return {}, ferr
 	}
+	if expected != "" && fresh.project != expected {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return {}, ERR_OBSERVATION_PROJECT_MISMATCH
+	}
 	if fresh.fingerprint != plan.fingerprint {
 		_ = sqlite.exec(s.db, "ROLLBACK")
-		return Consolidate_Result{plan = fresh^}, "consolidate sources changed since plan; re-plan required"
+		return Consolidate_Result{plan = fresh^}, ERR_CONSOLIDATE_FINGERPRINT_MISMATCH
 	}
 
 	sync_id := util.NewSyncID("obs")

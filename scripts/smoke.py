@@ -173,6 +173,36 @@ def main() -> int:
         assert kept == 1, kept
         assert bad == 0, bad
 
+        # engram's contracts: mem_session_summary takes content and leaves the session open; mem_save_prompt
+        # needs no session_id and takes an absolute directory; mem_timeline takes observation_id and checks the
+        # focus against the resolved project, and answers in engram's text form.
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            focus_id = db.execute("select id from observations where title = 'Cache miss 2'").fetchone()[0]
+        contracts = mcp(binary, data_dir, [
+            call(1, "mem_session_summary", {"session_id": "capture-session", "content": "## Goal\nfind the cache miss", "project": "ctxdb"}),
+            call(2, "mem_session_summary", {"session_id": "capture-session", "content": "   ", "project": "ctxdb"}),
+            call(3, "mem_save_prompt", {"content": "and the locale?", "project": "ctxdb"}),
+            call(4, "mem_save_prompt", {"content": "x", "directory": "relative/dir", "project": "ctxdb"}),
+            call(5, "mem_timeline", {"observation_id": focus_id, "project": "ctxdb"}),
+            call(6, "mem_timeline", {"observation_id": focus_id, "project": "other"}),
+            call(7, "mem_timeline", {"id": focus_id}),
+        ])
+        assert 'Session summary saved for project "ctxdb"' in tool_text(contracts[0]), contracts[0]
+        assert "content is required for mem_session_summary" in tool_text(contracts[1]), contracts[1]
+        assert tool_text(contracts[2]).startswith('Prompt saved: "and the locale?"'), contracts[2]
+        assert "must be an absolute directory" in tool_text(contracts[3]), contracts[3]
+        timeline = tool_text(contracts[4])
+        assert f">>> #{focus_id} [manual] Cache miss 2 <<<" in timeline and "Session: ctxdb" in timeline, timeline
+        assert "not found in resolved project" in tool_text(contracts[5]), contracts[5]
+        assert "observation_id is required" in tool_text(contracts[6]), contracts[6]
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            open_session = db.execute("select ended_at from sessions where id = 'capture-session'").fetchone()[0]
+            summary_title = db.execute("select title from observations where type = 'session_summary' and session_id = 'capture-session'").fetchone()[0]
+            prompt_session = db.execute("select session_id from user_prompts where content = 'and the locale?'").fetchone()[0]
+        assert open_session is None, open_session
+        assert summary_title == "Session summary: ctxdb", summary_title
+        assert prompt_session, prompt_session
+
         # mem_update and mem_delete require the caller to assert the owner, checked with the write (engram).
         with sqlite3.connect(data_dir / "engram.db") as db:
             cache_id = db.execute("select id from observations where title = 'Cache miss'").fetchone()[0]
@@ -285,22 +315,31 @@ def main() -> int:
                 "select id from observations where title in ('Merge A','Merge B') and deleted_at is null order by id"
             )]
         assert len(merge_ids) == 2
-        preview = mcp(
-            binary,
-            data_dir,
-            [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-              "params": {"name": "mem_consolidate", "arguments": {"ids": merge_ids}}}],
-        )
+        merge_args = {"ids_to_delete": merge_ids, "new_title": "Merged", "new_content": "alpha and beta",
+                      "expected_project": "ctxdb"}
+        def consolidate(n, arguments):
+            return {"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                    "params": {"name": "mem_consolidate", "arguments": arguments}}
+        refused = mcp(binary, data_dir, [
+            consolidate(1, {"ids": merge_ids}),
+            consolidate(2, {**merge_args, "expected_project": "other"}),
+            consolidate(3, {**merge_args, "confirm": True}),
+            consolidate(4, {**merge_args, "confirm": True, "fingerprint": "stale"}),
+            consolidate(5, {**merge_args, "ids_to_delete": [merge_ids[0], 1.5]}),
+        ])
+        codes = [json.loads(tool_text(r))["error"]["code"] for r in refused]
+        assert codes == ["invalid_arguments", "project_mismatch", "invalid_arguments", "fingerprint_mismatch",
+                         "invalid_arguments"], codes
+        assert json.loads(tool_text(refused[3]))["plan"]["fingerprint"]
+        preview = mcp(binary, data_dir, [consolidate(1, merge_args)])
         plan = json.loads(tool_text(preview[0]))
-        assert plan["plan"]["fingerprint"]
-        applied = mcp(
-            binary,
-            data_dir,
-            [{"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-              "params": {"name": "mem_consolidate", "arguments": {
-                  "ids": merge_ids, "confirm": True, "fingerprint": plan["plan"]["fingerprint"]}}}],
-        )
-        assert "survivor" in tool_text(applied[0]), tool_text(applied[0])
+        assert plan["status"] == "preview" and plan["plan"]["source_ids"] and plan["plan"]["fingerprint"], plan
+        assert plan["plan"]["survivor"]["title"] == "Merged", plan
+        applied = mcp(binary, data_dir, [consolidate(2, {**merge_args, "confirm": True,
+                                                       "fingerprint": plan["plan"]["fingerprint"]})])
+        done = json.loads(tool_text(applied[0]))
+        assert done["status"] == "consolidated" and sorted(done["soft_deleted_ids"]) == sorted(merge_ids), done
+        assert done["survivor"]["title"] == "Merged", done
         with sqlite3.connect(data_dir / "engram.db") as db:
             assert db.execute(
                 "select count(*) from observations where id in (?,?) and deleted_at is null",
