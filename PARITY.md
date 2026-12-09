@@ -9,12 +9,12 @@ the source wins.
 | Area | Status | Notes |
 |---|---|---|
 | Local store schema | ✅ core | Sessions, observations, prompts, FTS5 trigram, triggers, review columns, operation ledger table |
-| Schema migration | ⚠️ additive | Creates missing core objects and columns. No `user_version`, no `.migrate.lock`, no FTS DDL/trigger repair, no legacy table rebuilds (tasks 2-3) |
+| Schema migration | ⚠️ additive | Creates missing core objects and columns; FTS tables and triggers checked and rebuilt as engram's `migrateFTS`. No `user_version`, no `.migrate.lock`, no legacy table rebuilds (tasks 2-3) |
 | Project normalization | ⚠️ partial | lowercase/trim/collapse `--`/`__`; no NFC, remote-derived names not lowercased (task 5) |
 | Project detection | ⚠️ core | explicit, `ENGRAM_PROJECT`, config, git origin/root, single child, basename; no worktree → main checkout, repository identity binding or implicit-git collision advisory (task 5) |
 | Save observation | ✅ | redaction, truncation, scope, dedupe, topic upsert, review dates, sync id |
 | Replay-safe saves | ✅ v1 ledger | same fingerprint algorithm and conflict/expiry errors |
-| Search | ⚠️ | topic direct hit, FTS5 trigram, short-term LIKE fallback, bm25 composite rank, filters; tokenizer lacks `remove_diacritics 1`; no `response_format=compact` or relation annotations (tasks 2, 7) |
+| Search | ⚠️ | topic direct hit, FTS5 trigram, short-term LIKE fallback, bm25 composite rank, filters; tokenizer `trigram remove_diacritics 1` where SQLite has it (3.45 on; Windows 10's winsqlite3 3.43 does not, so plain `trigram` there); no `response_format=compact` or relation annotations (tasks 2, 7) |
 | Relations / judgments | ✅ core | `mem_judge`, `mem_judge_many`, `mem_compare`, conflict list/show/stats, lexical candidate scan |
 | Semantic conflict scan | ✅ | locked prompt, `claude`/`opencode` external runner, dry-run/apply, CLI + HTTP |
 | TUI | ✅ core | dashboard, search, recent, detail, timeline, sessions, session detail; ANSI/termios |
@@ -55,8 +55,9 @@ the source wins.
 
 ## Deliberate differences
 
-- SQLite is linked from the **system** library (`system:sqlite3`) instead of a
-  vendored Go driver.
+- SQLite is linked from the **system** library (`system:sqlite3`, `winsqlite3` on Windows) instead of a
+  vendored Go driver. Windows 10's winsqlite3 is 3.43, without trigram's `remove_diacritics` (3.45): its FTS
+  tables are plain `trigram`, and an engram store opened there has them rebuilt so.
 - MCP results may wrap full observations in an `{"observation": …, "state": …}`
   object where the Go server returns a flatter shape. Tool names match.
 - Conflict scan uses local FTS similarity unless `--semantic` is set; the
@@ -83,9 +84,9 @@ Sizes: S under 50 lines, M 50-200, L over 200. In order of impact for a local us
    end it); `mem_timeline` takes `observation_id` and `project` (and HTTP `/timeline`); `mem_consolidate`
    takes `ids_to_delete`, `new_title`, `new_content`, `expected_project`, `confirm`, `fingerprint` and returns
    `{status, plan, survivor, soft_deleted_ids}`; `mem_save_prompt` has `session_id` optional, `directory`/`cwd`.
-2. **FTS and migration safety** (M): tokenizer `trigram remove_diacritics 1`; compare FTS DDL, columns and
-   triggers and rebuild them as engram's `migrateFTS`; `PRAGMA user_version` (refuse a newer store) and the
-   `.migrate.lock` around migrations.
+2. **FTS and migration safety** (M): ~~tokenizer `trigram remove_diacritics 1`; compare FTS DDL, columns and
+   triggers and rebuild them as engram's `migrateFTS`~~ (done; the tokenizer only where SQLite has it); left:
+   `PRAGMA user_version` (refuse a newer store) and the `.migrate.lock` around migrations.
 3. **Old engram.db upgrades** (M): rebuild a legacy observations table, migrate `sync_chunks`, normalize
    legacy rows (`updated_at`, `sync_id`, scope, counts), fill NULL prompt `project`/`sync_id`; the missing
    indexes (topic, dedupe, deleted, sync_id, scope, `LOWER(project)`, unique `idx_prompts_source_inbox`);

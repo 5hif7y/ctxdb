@@ -1,5 +1,6 @@
 package store
 
+import "core:fmt"
 import "core:strings"
 
 import "../sqlite"
@@ -335,19 +336,141 @@ migrate :: proc(s: ^STORE) -> string {
 	if err := sqlite.exec(s.db, FTS_TRIGGERS); err != "" {
 		return err
 	}
-	// Older stores may have source rows without a matching FTS index. Rebuild
-	// only when counts disagree; a healthy Engram store is left untouched.
-	if fts_count(s, "observations", "deleted_at IS NULL") != fts_count(s, "observations_fts_docsize", "") {
-		if err := rebuild_observations_fts(s); err != "" {
+	// engram migrateFTS: a table whose columns, tokenizer or content binding differ from today's, or whose triggers
+	// do, is rebuilt with its triggers; so is one whose row count disagrees with its source (an older ctxdb).
+	tokenizer := fts_tokenizer(s)
+	observations_ok := fts_table_matches(s, "observations_fts", {"title", "content", "tool_name", "type", "project", "topic_key"}, "observations", tokenizer) &&
+		fts_triggers_match(s, {
+			{"obs_fts_insert", {"afterinsertonobservations", "whennew.deleted_atisnull"}},
+			{"obs_fts_delete", {"beforedeleteonobservations", "whenold.deleted_atisnull", "deletefromobservations_ftswhererowid=old.id"}},
+			{"obs_fts_update", {"beforeupdateonobservations", "whenold.deleted_atisnull", "deletefromobservations_ftswhererowid=old.id"}},
+			{"obs_fts_update_insert", {"afterupdateonobservations", "whennew.deleted_atisnull"}},
+		}) &&
+		fts_count(s, "observations", "deleted_at IS NULL") == fts_count(s, "observations_fts_docsize", "")
+	if !observations_ok {
+		if err := rebuild_observations_fts(s, tokenizer); err != "" {
 			return err
 		}
 	}
-	if fts_count(s, "user_prompts", "") != fts_count(s, "prompts_fts_docsize", "") {
-		if err := rebuild_prompts_fts(s); err != "" {
+	prompts_ok := fts_table_matches(s, "prompts_fts", {"content", "project"}, "user_prompts", tokenizer) &&
+		fts_triggers_match(s, {
+			{"prompt_fts_insert", {"afterinsertonuser_prompts"}},
+			{"prompt_fts_delete", {"beforedeleteonuser_prompts", "deletefromprompts_ftswhererowid=old.id"}},
+			{"prompt_fts_update", {"beforeupdateonuser_prompts", "deletefromprompts_ftswhererowid=old.id"}},
+			{"prompt_fts_update_insert", {"afterupdateonuser_prompts"}},
+		}) &&
+		fts_count(s, "user_prompts", "") == fts_count(s, "prompts_fts_docsize", "")
+	if !prompts_ok {
+		if err := rebuild_prompts_fts(s, tokenizer); err != "" {
 			return err
 		}
 	}
 	return ""
+}
+
+// engram's tokenizer, 'trigram remove_diacritics 1' (so "cafe" finds "café"), when this SQLite has it (3.45 on);
+// plain 'trigram' on an older one (Windows 10's winsqlite3 is 3.43).
+FTS_TOKENIZER :: "trigram remove_diacritics 1"
+FTS_TOKENIZER_PLAIN :: "trigram"
+
+fts_tokenizer :: proc(s: ^STORE) -> string {
+	probe := sqlite.exec(s.db, "CREATE VIRTUAL TABLE temp.ctxdb_fts_probe USING fts5(x, tokenize='trigram remove_diacritics 1'); DROP TABLE temp.ctxdb_fts_probe;")
+	if probe != "" {
+		return FTS_TOKENIZER_PLAIN
+	}
+	return FTS_TOKENIZER
+}
+
+// engram normalizeFTSSQL: no whitespace, lower case.
+normalize_fts_sql :: proc(ddl: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for r in ddl {
+		switch r {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+		case 'A' ..= 'Z':
+			strings.write_rune(&b, r + ('a' - 'A'))
+		case:
+			strings.write_rune(&b, r)
+		}
+	}
+	return strings.to_string(b)
+}
+
+// engram ftsTableMatches: the visible columns in order, and the tokenizer and content binding in the DDL.
+fts_table_matches :: proc(s: ^STORE, table: string, columns: []string, content_table, tokenizer: string) -> bool {
+	stmt, err := sqlite.prepare(s.db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+	if err != "" {
+		return false
+	}
+	_ = sqlite.bind_text(&stmt, 1, table)
+	has, serr := sqlite.step(&stmt)
+	ddl := ""
+	if serr == "" && has {
+		ddl = strings.clone(sqlite.column_text(&stmt, 0), context.temp_allocator)
+	}
+	sqlite.finalize(&stmt)
+	if ddl == "" {
+		return false
+	}
+	cols, cerr := sqlite.prepare(s.db, "SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0 ORDER BY cid")
+	if cerr != "" {
+		return false
+	}
+	defer sqlite.finalize(&cols)
+	_ = sqlite.bind_text(&cols, 1, table)
+	i := 0
+	for {
+		row, rerr := sqlite.step(&cols)
+		if rerr != "" {
+			return false
+		}
+		if !row {
+			break
+		}
+		if i >= len(columns) || sqlite.column_text(&cols, 0) != columns[i] {
+			return false
+		}
+		i += 1
+	}
+	if i != len(columns) {
+		return false
+	}
+	normalized := normalize_fts_sql(ddl)
+	return strings.contains(normalized, fmt.tprintf("createvirtualtable%susingfts5(", table)) &&
+		strings.contains(normalized, fmt.tprintf("tokenize='%s'", normalize_fts_sql(tokenizer))) &&
+		strings.contains(normalized, fmt.tprintf("content='%s'", content_table)) &&
+		strings.contains(normalized, "content_rowid='id'")
+}
+
+FTS_Trigger :: struct {
+	name:      string,
+	fragments: []string,
+}
+
+// engram ftsTriggersMatch: every trigger exists and its normalized DDL holds each fragment.
+fts_triggers_match :: proc(s: ^STORE, expected: []FTS_Trigger) -> bool {
+	for trigger in expected {
+		stmt, err := sqlite.prepare(s.db, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+		if err != "" {
+			return false
+		}
+		_ = sqlite.bind_text(&stmt, 1, trigger.name)
+		has, serr := sqlite.step(&stmt)
+		ddl := ""
+		if serr == "" && has {
+			ddl = normalize_fts_sql(sqlite.column_text(&stmt, 0))
+		}
+		sqlite.finalize(&stmt)
+		if ddl == "" {
+			return false
+		}
+		for fragment in trigger.fragments {
+			if !strings.contains(ddl, fragment) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 fts_count :: proc(s: ^STORE, table: string, filter: string) -> i64 {
@@ -367,8 +490,8 @@ fts_count :: proc(s: ^STORE, table: string, filter: string) -> i64 {
 	return sqlite.column_int(&stmt, 0)
 }
 
-rebuild_observations_fts :: proc(s: ^STORE) -> string {
-	return sqlite.exec(s.db, `
+rebuild_observations_fts :: proc(s: ^STORE, tokenizer := FTS_TOKENIZER_PLAIN) -> string {
+	return fts_rebuild_tx(s, fmt.tprintf(`
 		DROP TRIGGER IF EXISTS obs_fts_insert;
 		DROP TRIGGER IF EXISTS obs_fts_update_insert;
 		DROP TRIGGER IF EXISTS obs_fts_update;
@@ -376,10 +499,10 @@ rebuild_observations_fts :: proc(s: ^STORE) -> string {
 		DROP TABLE IF EXISTS observations_fts;
 		CREATE VIRTUAL TABLE observations_fts USING fts5(
 			title, content, tool_name, type, project, topic_key,
-			tokenize='trigram', content='observations', content_rowid='id'
+			tokenize='%s', content='observations', content_rowid='id'
 		);
-		INSERT INTO observations_fts(observations_fts) VALUES('rebuild');
-		DELETE FROM observations_fts WHERE rowid IN (SELECT id FROM observations WHERE deleted_at IS NOT NULL);
+		INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+		SELECT id, title, content, tool_name, type, project, topic_key FROM observations WHERE deleted_at IS NULL;
 		CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations
 		WHEN new.deleted_at IS NULL BEGIN
 			INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
@@ -398,20 +521,32 @@ rebuild_observations_fts :: proc(s: ^STORE) -> string {
 			INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
 			VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
 		END;
-	`)
+	`, tokenizer))
 }
 
-rebuild_prompts_fts :: proc(s: ^STORE) -> string {
-	return sqlite.exec(s.db, `
+// The whole rebuild or none of it.
+fts_rebuild_tx :: proc(s: ^STORE, sql: string) -> string {
+	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
+		return err
+	}
+	if err := sqlite.exec(s.db, sql); err != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return err
+	}
+	return sqlite.exec(s.db, "COMMIT")
+}
+
+rebuild_prompts_fts :: proc(s: ^STORE, tokenizer := FTS_TOKENIZER_PLAIN) -> string {
+	return fts_rebuild_tx(s, fmt.tprintf(`
 		DROP TRIGGER IF EXISTS prompt_fts_insert;
 		DROP TRIGGER IF EXISTS prompt_fts_update_insert;
 		DROP TRIGGER IF EXISTS prompt_fts_update;
 		DROP TRIGGER IF EXISTS prompt_fts_delete;
 		DROP TABLE IF EXISTS prompts_fts;
 		CREATE VIRTUAL TABLE prompts_fts USING fts5(
-			content, project, tokenize='trigram', content='user_prompts', content_rowid='id'
+			content, project, tokenize='%s', content='user_prompts', content_rowid='id'
 		);
-		INSERT INTO prompts_fts(prompts_fts) VALUES('rebuild');
+		INSERT INTO prompts_fts(rowid, content, project) SELECT id, content, project FROM user_prompts;
 		CREATE TRIGGER prompt_fts_insert AFTER INSERT ON user_prompts BEGIN
 			INSERT INTO prompts_fts(rowid, content, project) VALUES (new.id, new.content, new.project);
 		END;
@@ -424,7 +559,7 @@ rebuild_prompts_fts :: proc(s: ^STORE) -> string {
 		CREATE TRIGGER prompt_fts_update_insert AFTER UPDATE ON user_prompts BEGIN
 			INSERT INTO prompts_fts(rowid, content, project) VALUES (new.id, new.content, new.project);
 		END;
-	`)
+	`, tokenizer))
 }
 
 // ensure_core_columns upgrades stores created by older Engram schemas. Every

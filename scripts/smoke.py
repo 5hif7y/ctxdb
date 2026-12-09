@@ -346,6 +346,22 @@ def main() -> int:
                 merge_ids,
             ).fetchone()[0] == 0
 
+        # engram migrateFTS: a trigger of an older shape, or an FTS table with another tokenizer, is rebuilt with
+        # its triggers when the store opens, and search keeps finding what it found.
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            db.executescript("""
+                DROP TRIGGER obs_fts_update;
+                CREATE TRIGGER obs_fts_update BEFORE UPDATE ON observations BEGIN SELECT 1; END;
+                DROP TABLE prompts_fts;
+                CREATE VIRTUAL TABLE prompts_fts USING fts5(content, project, content='user_prompts', content_rowid='id');
+            """)
+        assert "Merged" in run(binary, data_dir, "search", "alpha and beta")
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            trigger = db.execute("select sql from sqlite_master where name = 'obs_fts_update'").fetchone()[0]
+            prompts_ddl = db.execute("select sql from sqlite_master where name = 'prompts_fts'").fetchone()[0]
+        assert "DELETE FROM observations_fts" in trigger, trigger
+        assert "trigram" in prompts_ddl, prompts_ddl
+
         # ── Relations / conflicts ──────────────────────────────────────────
         run(binary, data_dir, "conflicts", "scan", "--project", "ctxdb", "--apply", "--limit", "20")
         with sqlite3.connect(data_dir / "engram.db") as db:
