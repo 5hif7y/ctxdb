@@ -222,7 +222,7 @@ tool_list :: proc() -> [dynamic]Tool {
 			"project" = str_prop("Known project; omit for current project"),
 			"all_projects" = bool_prop("Search every project"),
 			"scope" = str_prop("Optional scope filter"),
-			"match" = str_prop("all (default) or any"),
+			"match_mode" = str_prop("all (default) or any"),
 			"limit" = int_prop("Max results (default 10)"),
 		}, []string{"query"}),
 	})
@@ -764,7 +764,8 @@ handle_search :: proc(s: ^store.STORE, default_project: string, id: json.Value, 
 		project = project_name,
 		scope = arg_string(args, "scope"),
 		limit = arg_int(args, "limit", 10),
-		match_mode = arg_string(args, "match"),
+		// engram's name is match_mode; match stays as an alias for callers of earlier ctxdb.
+		match_mode = arg_string(args, "match_mode") if arg_present(args, "match_mode") else arg_string(args, "match"),
 	})
 	if serr != "" {
 		write_tool_error(id, serr)

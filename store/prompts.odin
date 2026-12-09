@@ -131,6 +131,14 @@ RecentPrompts :: proc(s: ^STORE, project_arg: string, limit_arg: int) -> ([]Prom
 }
 
 SearchPrompts :: proc(s: ^STORE, query, project_arg: string, limit_arg: int) -> ([]Prompt, string) {
+	if verr := util.ValidateFTSQueryLength(query); verr != "" {
+		return nil, verr
+	}
+	if util.HasShortFTSTerm(query) {
+		if verr := util.ValidateShortTermFTSQuery(query); verr != "" {
+			return nil, verr
+		}
+	}
 	project_name, _ := util.NormalizeProject(project_arg)
 	limit := limit_arg
 	if limit <= 0 {
@@ -141,7 +149,6 @@ SearchPrompts :: proc(s: ^STORE, query, project_arg: string, limit_arg: int) -> 
 		sql = `SELECT p.id, ifnull(p.sync_id,''), p.session_id, p.content, ifnull(p.project,''), p.created_at, ifnull(p.source_inbox_id,'')
 			FROM user_prompts p WHERE `
 		terms := util.SplitSearchTerms(query)
-	defer delete(terms)
 		defer delete(terms)
 		if len(terms) == 0 {
 			return nil, ""

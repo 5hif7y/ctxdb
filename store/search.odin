@@ -52,6 +52,14 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 	if strings.trim_space(query) == "" {
 		return nil, ""
 	}
+	if verr := util.ValidateFTSQueryLength(query); verr != "" {
+		return nil, verr
+	}
+	if util.HasShortFTSTerm(query) {
+		if verr := util.ValidateShortTermFTSQuery(query); verr != "" {
+			return nil, verr
+		}
+	}
 	project_name, _ := util.NormalizeProject(opts.project)
 	limit := opts.limit
 	if limit <= 0 {
@@ -161,7 +169,6 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	if opts.match_mode == "any" {
 		// "any" drops the implicit AND by joining quoted terms with OR.
 		terms := util.SplitSearchTerms(query)
-	defer delete(terms)
 		defer delete(terms)
 		quoted := make([dynamic]string, 0, len(terms))
 		defer delete(quoted)

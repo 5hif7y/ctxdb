@@ -91,6 +91,8 @@ Open :: proc(cfg: Config) -> (^STORE, string) {
 	_ = sqlite.exec(db, "PRAGMA busy_timeout=5000")
 	_ = sqlite.exec(db, "PRAGMA foreign_keys=ON")
 	_ = sqlite.exec(db, "PRAGMA synchronous=NORMAL")
+	// What a checkpoint leaves of the WAL is cut back to 64 MiB (engram dbbd08d).
+	_ = sqlite.exec(db, "PRAGMA journal_size_limit=67108864")
 
 	if merr := migrate(s); merr != "" {
 		Close(s)

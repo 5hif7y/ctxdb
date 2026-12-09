@@ -199,6 +199,30 @@ def main() -> int:
         shown = run(binary, data_dir, "get", str(first_id), extra_env={"ENGRAM_TIMEZONE": "Asia/Tokyo"})
         assert "created: " + tokyo in shown, (tokyo, shown)
 
+        # engram's later local fixes: explicit merges admit only separator variants and existing sources; FTS
+        # queries are bounded; match_mode is the argument's name; the WAL is capped; judgments drop private blocks.
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            db.execute("insert into observations (sync_id, session_id, type, title, content, project, scope, normalized_hash) values ('obs-merge-1', 'capture-session', 'manual', 'Variant', 'x', 'my app', 'project', 'h1')")
+            db.commit()
+        merged = mcp(binary, data_dir, [
+            call(1, "mem_merge_projects", {"from": "my app", "to": "my-app"}),
+            call(2, "mem_merge_projects", {"from": "ctxdb", "to": "other-app"}),
+            call(3, "mem_merge_projects", {"from": "no-such", "to": "nosuch"}),
+            call(4, "mem_merge_projects", {"from": "my-app", "to": "inbox"}),
+            call(5, "mem_search", {"query": "x" * 65537, "project": "ctxdb"}),
+            call(6, "mem_search", {"query": " ".join(["ab"] * 769), "project": "ctxdb"}),
+            call(7, "mem_search", {"query": "Cache miss", "project": "ctxdb", "match_mode": "bogus"}),
+        ])
+        assert json.loads(tool_text(merged[0]))["observations_updated"] == 1, merged[0]
+        assert "must normalize to canonical project \"other-app\" or differ only by ASCII spaces, '-' and '_' separators" in tool_text(merged[1]), merged[1]
+        assert 'source project "no-such" does not exist' in tool_text(merged[2]), merged[2]
+        assert "reserved inbox project cannot be a merge destination" in tool_text(merged[3]), merged[3]
+        assert "fts query too large: got 65537 bytes; maximum is 65536 bytes" in tool_text(merged[4]), merged[4]
+        assert "fts query too large: got 769 terms; maximum is 768 terms for short-term search" in tool_text(merged[5]), merged[5]
+        assert "invalid match_mode" in tool_text(merged[6]), merged[6]
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            assert db.execute("select count(*) from observations where project = 'my-app'").fetchone()[0] == 1
+
         # Soft delete hides from search, hard delete removes the row.
         run(binary, data_dir, "delete", "2")
         out = run(binary, data_dir, "search", "Dedupe test")

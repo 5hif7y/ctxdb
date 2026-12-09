@@ -257,8 +257,9 @@ JudgeRelation :: proc(s: ^STORE, p: Judge_Relation_Params) -> (Relation, string)
 		return {}, perr
 	}
 	_ = sqlite.bind_text(&stmt, 1, p.relation)
-	_ = bind_nullable(&stmt, 2, p.reason)
-	_ = bind_nullable(&stmt, 3, p.evidence)
+	// Private blocks never reach a judgment's free text (engram 03ce03a); rows already stored stay as they are.
+	_ = bind_nullable(&stmt, 2, util.StripPrivateTags(p.reason))
+	_ = bind_nullable(&stmt, 3, util.StripPrivateTags(p.evidence))
 	if c, ok := confidence.?; ok {
 		_ = sqlite.bind_double(&stmt, 4, c)
 	} else {
@@ -554,6 +555,12 @@ ScanProject :: proc(s: ^STORE, opts: Scan_Options) -> (Scan_Result, string) {
 	}
 	result.inspected = len(type_sources)
 
+	// Bound every source title before any FTS work, as engram's scanCandidateBatch does.
+	for source in type_sources {
+		if verr := util.ValidateFTSQueryLength(source.title); verr != "" {
+			return result, cat("scanCandidateBatch: ", verr)
+		}
+	}
 	for source in type_sources {
 		fts_query := util.SanitizeFTS(source.title)
 		if strings.trim_space(fts_query) == "" {
@@ -709,6 +716,12 @@ FindCandidatePairs :: proc(s: ^STORE, project_arg: string, inspection_arg, per_s
 	out := make([dynamic]Candidate_Pair)
 	seen := make(map[string]bool)
 	defer delete(seen)
+	for source in sources {
+		if verr := util.ValidateFTSQueryLength(source.title); verr != "" {
+			delete(out)
+			return nil, cat("scanCandidateBatch: ", verr)
+		}
+	}
 	for source in sources {
 		fts_query := util.SanitizeFTS(source.title)
 		if strings.trim_space(fts_query) == "" { continue }

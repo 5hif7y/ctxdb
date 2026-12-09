@@ -600,7 +600,7 @@ handle_search :: proc(s: ^store.STORE, req: Request, default_project: string) ->
 	results, err := store.Search(s, query, store.SearchOptions{
 		type = query_string(req, "type"), project = project_name,
 		scope = query_string(req, "scope"), limit = query_int(req, "limit", 10),
-		match_mode = query_string(req, "match"),
+		match_mode = query_string(req, "match_mode") if query_string(req, "match_mode") != "" else query_string(req, "match"),
 	})
 	if err != "" {
 		return json_error(400, err)

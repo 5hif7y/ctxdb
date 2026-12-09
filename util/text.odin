@@ -5,6 +5,7 @@ import "core:crypto"
 import "core:crypto/sha2"
 import "core:encoding/endian"
 import "core:encoding/hex"
+import "core:fmt"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -207,6 +208,29 @@ HasShortFTSTerm :: proc(query: string) -> bool {
 		}
 	}
 	return false
+}
+
+// The most an FTS query may be (engram 5cde7fd): 65536 raw bytes, and 768 terms where a short term sends it to the
+// LIKE fallback, below where SQLite was seen to fail (990 terms) with headroom.
+MAX_FTS_QUERY_BYTES :: 65_536
+MAX_FTS_SHORT_TERM_QUERY_TERMS :: 768
+
+// ValidateFTSQueryLength refuses a query over MAX_FTS_QUERY_BYTES with engram's message; "" when it fits.
+ValidateFTSQueryLength :: proc(query: string) -> string {
+	if len(query) > MAX_FTS_QUERY_BYTES {
+		return fmt.tprintf("fts query too large: got %d bytes; maximum is %d bytes; shorten the query and retry", len(query), MAX_FTS_QUERY_BYTES)
+	}
+	return ""
+}
+
+// ValidateShortTermFTSQuery refuses a LIKE-fallback query of more than MAX_FTS_SHORT_TERM_QUERY_TERMS terms.
+ValidateShortTermFTSQuery :: proc(query: string) -> string {
+	terms := SplitSearchTerms(query)
+	defer delete(terms)
+	if len(terms) > MAX_FTS_SHORT_TERM_QUERY_TERMS {
+		return fmt.tprintf("fts query too large: got %d terms; maximum is %d terms for short-term search; shorten the query and retry", len(terms), MAX_FTS_SHORT_TERM_QUERY_TERMS)
+	}
+	return ""
 }
 
 // EscapeLike escapes a term for a LIKE ... ESCAPE '\' pattern.

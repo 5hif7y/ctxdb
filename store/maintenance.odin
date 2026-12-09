@@ -1,6 +1,7 @@
 // Local maintenance operations: destructive deletes and project curation.
 package store
 
+import "core:fmt"
 import "core:strings"
 
 import "../sqlite"
@@ -164,29 +165,99 @@ DeleteProject :: proc(s: ^STORE, project_arg: string, hard: bool) -> (Delete_Pro
 	return result, ""
 }
 
-MergeProjects :: proc(s: ^STORE, sources: []string, canonical_arg: string) -> (Merge_Result, string) {
-	canonical, _ := util.NormalizeProject(canonical_arg)
-	result := Merge_Result{canonical = canonical}
-	source_names := make([dynamic]string)
-	if canonical == "" {
-		return result, "canonical project is required"
+RESERVED_INBOX_PROJECT :: "inbox"
+
+// Whether a source project may merge into canonical (engram mergeProjectEligible): the same normalized name, or, named
+// explicitly, a name that differs only by ASCII spaces and '-' and '_' separators.
+merge_project_eligible :: proc(source, canonical: string, explicit: bool) -> bool {
+	if source == canonical {
+		return true
 	}
+	if !explicit {
+		return false
+	}
+	strip :: proc(name: string) -> string {
+		out := strings.builder_make(context.temp_allocator)
+		for r in name {
+			if r != '-' && r != '_' && r != ' ' {
+				strings.write_rune(&out, r)
+			}
+		}
+		return strings.to_string(out)
+	}
+	return strip(source) == strip(canonical)
+}
+
+// The sources of a merge, normalized and checked as engram's mergeProjects checks them before any write.
+@(private)
+merge_sources_check :: proc(sources: []string, canonical_arg: string, explicit: bool) -> (canonical: string, err: string) {
+	canonical, _ = util.NormalizeProject(canonical_arg)
+	if canonical == "" {
+		return "", "canonical project name must not be empty"
+	}
+	if canonical == RESERVED_INBOX_PROJECT {
+		return "", "reserved inbox project cannot be a merge destination"
+	}
+	for source in sources {
+		normalized, _ := util.NormalizeProject(source)
+		if normalized == "" {
+			return "", "source project name must not be empty"
+		}
+		if !merge_project_eligible(normalized, canonical, explicit) {
+			if explicit {
+				return "", fmt.tprintf("source project %q must normalize to canonical project %q or differ only by ASCII spaces, '-' and '_' separators", source, canonical)
+			}
+			return "", fmt.tprintf("source project %q must normalize to canonical project %q", source, canonical)
+		}
+	}
+	return canonical, ""
+}
+
+// MergeProjects moves the rows stored under each source spelling onto canonical, in one transaction (engram
+// mergeProjects; explicit is MergeExplicitProjectVariants, what the CLI and MCP name). An explicit source must exist;
+// the rows matched are those of its exact spelling.
+MergeProjects :: proc(s: ^STORE, sources: []string, canonical_arg: string, explicit := true) -> (Merge_Result, string) {
+	canonical, cerr := merge_sources_check(sources, canonical_arg, explicit)
+	result := Merge_Result{canonical = canonical}
+	if cerr != "" {
+		return result, cerr
+	}
+	source_names := make([dynamic]string)
 	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
+		delete(source_names)
 		return result, err
 	}
+	seen := make(map[string]bool, context.temp_allocator)
 	for src in sources {
+		if seen[src] {
+			continue
+		}
+		seen[src] = true
 		source := strings.trim_space(src)
-		if source == "" {
+		if explicit {
+			total := 0
+			for table in ([]string{"observations", "sessions", "user_prompts"}) {
+				n, _ := count_where(s, table, "project = ?", source)
+				total += n
+			}
+			if total == 0 {
+				_ = sqlite.exec(s.db, "ROLLBACK")
+				delete(source_names)
+				return result, fmt.tprintf("source project %q does not exist", source)
+			}
+		}
+		if src == canonical || source == "" || source == canonical {
 			continue
 		}
-		normalized, _ := util.NormalizeProject(source)
-		if normalized == canonical && source == canonical {
-			continue
+		obs := exec_changes_pair(s.db, "UPDATE observations SET project = ? WHERE project = ?", canonical, source)
+		sess := exec_changes_pair(s.db, "UPDATE sessions SET project = ? WHERE project = ?", canonical, source)
+		prompts := exec_changes_pair(s.db, "UPDATE user_prompts SET project = ? WHERE project = ?", canonical, source)
+		result.observations_updated += obs
+		result.sessions_updated += sess
+		result.prompts_updated += prompts
+		if obs + sess + prompts > 0 {
+			append(&source_names, source)
 		}
-		append(&source_names, source)
-		result.observations_updated += exec_changes_pair(s.db, "UPDATE observations SET project = ? WHERE LOWER(project) = ?", canonical, normalized)
-		result.sessions_updated += exec_changes_pair(s.db, "UPDATE sessions SET project = ? WHERE LOWER(project) = ?", canonical, normalized)
-		result.prompts_updated += exec_changes_pair(s.db, "UPDATE user_prompts SET project = ? WHERE LOWER(project) = ?", canonical, normalized)
 	}
 	if err := sqlite.exec(s.db, "COMMIT"); err != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
@@ -287,20 +358,23 @@ exec_changes_pair :: proc(db: ^sqlite.DB, sql, a, b: string) -> int {
 	return sqlite.changes(db)
 }
 
-PreviewMergeProjects :: proc(s: ^STORE, sources: []string, canonical: string) -> (Merge_Result, string) {
-	canonical_name, _ := util.NormalizeProject(canonical)
+// PreviewMergeProjects counts, with no write, the rows MergeProjects would move (engram PreviewExplicitProjectMerge).
+PreviewMergeProjects :: proc(s: ^STORE, sources: []string, canonical: string, explicit := true) -> (Merge_Result, string) {
+	canonical_name, cerr := merge_sources_check(sources, canonical, explicit)
 	result := Merge_Result{canonical = canonical_name}
+	if cerr != "" {
+		return result, cerr
+	}
 	source_names := make([dynamic]string)
 	for src in sources {
 		source := strings.trim_space(src)
-		if source == "" {
+		if source == "" || source == canonical_name {
 			continue
 		}
-		normalized, _ := util.NormalizeProject(source)
 		append(&source_names, source)
-		obs, _ := count_where(s, "observations", "LOWER(project) = ?", normalized)
-		sess, _ := count_where(s, "sessions", "LOWER(project) = ?", normalized)
-		prompts, _ := count_where(s, "user_prompts", "LOWER(project) = ?", normalized)
+		obs, _ := count_where(s, "observations", "project = ?", source)
+		sess, _ := count_where(s, "sessions", "project = ?", source)
+		prompts, _ := count_where(s, "user_prompts", "project = ?", source)
 		result.observations_updated += obs
 		result.sessions_updated += sess
 		result.prompts_updated += prompts

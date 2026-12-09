@@ -138,7 +138,8 @@ Resolve_all :: proc(explicit: string) -> (string, string) {
 resolve_config :: proc(cfg_path: string, dir: string) -> (Result, string) {
 	data, err := os.read_entire_file_from_path(cfg_path, context.allocator)
 	if err != nil {
-		return {}, fmt.tprintf("invalid .engram/config.json: cannot read %s", cfg_path)
+		// Unreadable is not invalid: engram 4b83f53 tells them apart, with the OS error.
+		return {}, fmt.tprintf("cannot read .engram/config.json: %s", os.error_string(err))
 	}
 	defer delete(data)
 
