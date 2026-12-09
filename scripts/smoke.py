@@ -38,7 +38,7 @@ def run(binary: Path, data_dir: Path, *args: str, check: bool = True, extra_env:
         [str(binary), *args],
         cwd=ROOT,
         env=env,
-        text=True,
+        text=True, encoding="utf-8",
         capture_output=True,
         timeout=30,
     )
@@ -59,7 +59,7 @@ def mcp(binary: Path, data_dir: Path, requests: list[dict]) -> list[dict]:
         cwd=ROOT,
         env=env,
         input=payload,
-        text=True,
+        text=True, encoding="utf-8",
         capture_output=True,
         timeout=30,
     )
@@ -398,7 +398,7 @@ def main() -> int:
             def ctx(*args, cwd=ROOT):
                 env = dict(os.environ)
                 env["ENGRAM_DATA_DIR"] = str(org_dir)
-                return subprocess.run([str(binary), *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=30)
+                return subprocess.run([str(binary), *args], cwd=cwd, env=env, text=True, encoding="utf-8", capture_output=True, timeout=30)
             assert ctx("save", "Org note", "same body", "--project", "orgtest", "--org", " acme ").returncode == 0
             assert ctx("save", "Org note", "same body", "--project", "orgtest", "--org", "beta").returncode == 0
             assert ctx("save", "Org note", "same body", "--project", "orgtest", "--org", "acme").returncode == 0
@@ -572,7 +572,7 @@ def main() -> int:
         env["ENGRAM_DATA_DIR"] = str(data_dir)
         watcher = subprocess.Popen(
             [str(binary), "obsidian-export", "--vault", str(watch_vault), "--all", "--watch"],
-            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             # Windows: a group of its own, so Ctrl+Break reaches the watcher alone.
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
@@ -615,7 +615,7 @@ def main() -> int:
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
         )
         try:
             base = f"http://127.0.0.1:{port}"
