@@ -4,6 +4,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
+
+if os.name == "nt":
+    # It drives the TUI through a POSIX pseudo-terminal; Windows has ConPTY, which the standard library lacks.
+    print("tui smoke: skipped on Windows (needs a POSIX pty)")
+    sys.exit(0)
+
 import pty
 import re
 import select

@@ -100,7 +100,7 @@ Compare :: proc(prompt: string, explicit_runner := "") -> (Verdict, string) {
 	}
 	os.close(stdin_w)
 
-	desc := os.Process_Desc{command = command, stdin = stdin_r}
+	desc := os.Process_Desc{command = resolve_command(command), stdin = stdin_r}
 	state, stdout, stderr, exec_err := os.process_exec(desc, context.allocator)
 	if exec_err != nil {
 		return {}, cat("agent CLI failed: ", os.error_string(exec_err))

@@ -126,36 +126,9 @@ parse_uint :: proc(text: string) -> (int, bool) {
 
 // ─── Terminal raw mode ──────────────────────────────────────────────────────
 
-Raw_State :: struct {
-	fd:       posix.FD,
-	original: posix.termios,
-}
-
-enable_raw :: proc() -> (Raw_State, string) {
-	fd := posix.FD(os.fd(os.stdin))
-	original: posix.termios
-	if posix.tcgetattr(fd, &original) != .OK {
-		return {}, "cannot read terminal attributes"
-	}
-	raw := original
-	raw.c_lflag &~= {.ICANON, .ECHO, .ISIG}
-	raw.c_iflag &~= {.ICRNL, .IXON}
-	raw.c_oflag &~= {.OPOST}
-	raw.c_cc[posix.Control_Char.VMIN] = 0
-	raw.c_cc[posix.Control_Char.VTIME] = 1
-	if posix.tcsetattr(fd, .TCSANOW, &raw) != .OK {
-		return {}, "cannot enable raw terminal mode"
-	}
-	return Raw_State{fd = fd, original = original}, ""
-}
-
-disable_raw :: proc(state: ^Raw_State) {
-	_ = posix.tcsetattr(state.fd, .TCSANOW, &state.original)
-}
-
 read_key :: proc() -> Key_Event {
 	buf: [1]u8
-	n, err := os.read(os.stdin, buf[:])
+	n, err := raw_read(buf[:])
 	if err != nil || n == 0 {
 		return Key_Event{key = .none}
 	}
@@ -191,7 +164,7 @@ read_key :: proc() -> Key_Event {
 
 read_byte_timeout :: proc() -> (u8, bool) {
 	buf: [1]u8
-	n, err := os.read(os.stdin, buf[:])
+	n, err := raw_read(buf[:])
 	if err != nil || n == 0 { return 0, false }
 	return buf[0], true
 }

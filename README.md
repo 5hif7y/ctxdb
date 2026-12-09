@@ -71,12 +71,17 @@ operations, and some legacy migration branches.
   sqlite3 :memory: "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram');"
   ```
 
+On Windows, the SQLite the system ships (`System32\winsqlite3.dll`, 3.43 on Windows 10 22H2, with FTS5 and
+`trigram`) through `winsqlite3.lib` of the Windows SDK: nothing to install beyond the SDK.
+
 ## Build
 
 ```sh
 make build
 ./ctxdb version
 ```
+
+On Windows: `odin build . -out:ctxdb.exe`. `scripts/smoke.py` runs there too (an agent CLI is found as Go's `exec.LookPath` finds it, by `PATHEXT`; Ctrl+Break stops `obsidian-export --watch`); `scripts/tui_smoke.py` needs a POSIX pty and skips.
 
 or directly:
 

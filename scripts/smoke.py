@@ -266,6 +266,10 @@ def main() -> int:
                 "printf '%s\\n' '{\"type\":\"result\",\"result\":\"{\\\"Relation\\\":\\\"related\\\",\\\"Confidence\\\":0.9,\\\"Reasoning\\\":\\\"smoke semantic\\\"}\",\"duration_ms\":5,\"modelUsage\":{\"fake-model\":{}}}'\n"
             )
             fake_claude.chmod(0o755)
+            if os.name == "nt":
+                # Windows runs no sh script: the same answer from a batch file, found by PATHEXT.
+                answer = fake_claude.read_text().splitlines()[2].split(" ", 2)[2].strip("'")
+                (fakebin / "claude.cmd").write_text("@echo off" + chr(10) + "more >nul" + chr(10) + "echo " + answer + chr(10))
             semantic = run(
                 binary, data_dir, "conflicts", "scan", "--semantic", "--project", "ctxdb",
                 "--apply", "--limit", "20", "--max-semantic", "5",
@@ -400,6 +404,8 @@ def main() -> int:
         watcher = subprocess.Popen(
             [str(binary), "obsidian-export", "--vault", str(watch_vault), "--all", "--watch"],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            # Windows: a group of its own, so Ctrl+Break reaches the watcher alone.
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         try:
             state = watch_vault / "engram" / ".engram-sync-state.json"
@@ -407,7 +413,7 @@ def main() -> int:
             while time.time() < deadline and not state.exists() and watcher.poll() is None:
                 time.sleep(0.05)
             assert state.exists(), "watch did not complete its first export"
-            watcher.send_signal(signal.SIGINT)
+            watcher.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
             out, err = watcher.communicate(timeout=10)
             assert watcher.returncode == 0, (watcher.returncode, out, err)
             assert "stopped after" in err, err
