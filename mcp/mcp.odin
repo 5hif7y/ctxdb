@@ -309,15 +309,17 @@ tool_list :: proc() -> [dynamic]Tool {
 		name = "mem_delete",
 		description = "Delete an observation by ID. Soft-delete by default; hard_delete=true is permanent.",
 		inputSchema = schema(map[string]Property{
-			"id" = int_prop("Observation ID"),
-			"hard_delete" = bool_prop("Permanently remove the row"),
-		}, []string{"id"}),
+			"id" = int_prop("Observation ID to delete"),
+			"expected_project" = str_prop("Explicit expected owner of the observation"),
+			"hard_delete" = bool_prop("If true, permanently deletes the observation"),
+		}, []string{"id", "expected_project"}),
 	})
 	append(&tools, Tool{
 		name = "mem_update",
 		description = "Update an existing observation by ID. Only provided fields change.",
 		inputSchema = schema(map[string]Property{
-			"id" = int_prop("Observation ID"),
+			"id" = int_prop("Observation ID to update"),
+			"expected_project" = str_prop("Required expected owner, checked atomically against the observation; independent of the server's current project"),
 			"title" = str_prop("New title"),
 			"content" = str_prop("New content"),
 			"find" = str_prop("Literal text to replace (requires replace)"),
@@ -325,7 +327,7 @@ tool_list :: proc() -> [dynamic]Tool {
 			"type" = str_prop("New type"),
 			"scope" = str_prop("New scope"),
 			"topic_key" = str_prop("New topic key"),
-		}, []string{"id"}),
+		}, []string{"id", "expected_project"}),
 	})
 	append(&tools, Tool{
 		name = "mem_stats",
@@ -601,12 +603,23 @@ handle_tool_call :: proc(s: ^store.STORE, default_project: string, id: json.Valu
 		text, _ := json_text(result)
 		write_tool_result(id, text)
 	case "mem_delete":
-		err := store.DeleteObservation(s, i64(arg_int(args, "id", 0)), arg_bool(args, "hard_delete", false))
-		if err != "" {
-			write_tool_error(id, err)
+		// The caller asserts the owner, checked in the same transaction as the delete (engram handleDelete).
+		expected := arg_string(args, "expected_project")
+		if _, verr := store.ValidateExpectedProject(expected); verr != "" {
+			write_tool_error(id, verr)
 			return
 		}
-		write_tool_result(id, "Observation deleted")
+		target := i64(arg_int(args, "id", 0))
+		if target == 0 {
+			write_tool_error(id, "id is required")
+			return
+		}
+		hard := arg_bool(args, "hard_delete", false)
+		if err := store.DeleteObservationForProject(s, target, expected, hard); err != "" {
+			write_tool_error(id, cat("Failed to delete memory: ", err))
+			return
+		}
+		write_tool_result(id, fmt.tprintf("Memory #%d %s", target, "permanently deleted" if hard else "soft-deleted"))
 	case "mem_update":
 		handle_update(s, id, args)
 	case "mem_stats":
@@ -909,6 +922,17 @@ handle_search_prompts :: proc(s: ^store.STORE, default_project: string, id: json
 }
 
 handle_update :: proc(s: ^store.STORE, id: json.Value, args: json.Object) {
+	// The caller asserts the owner, checked in the same transaction as the update (engram handleUpdate).
+	expected := arg_string(args, "expected_project")
+	if _, verr := store.ValidateExpectedProject(expected); verr != "" {
+		write_tool_error(id, verr)
+		return
+	}
+	target := i64(arg_int(args, "id", 0))
+	if target == 0 {
+		write_tool_error(id, "id is required")
+		return
+	}
 	params: store.UpdateObservationParams
 	if arg_present(args, "title") {
 		params.title = arg_string(args, "title")
@@ -931,9 +955,13 @@ handle_update :: proc(s: ^store.STORE, id: json.Value, args: json.Object) {
 	if arg_present(args, "topic_key") {
 		params.topic_key = arg_string(args, "topic_key")
 	}
-	updated, err := store.UpdateObservation(s, i64(arg_int(args, "id", 0)), params)
+	if params.title == nil && params.content == nil && params.find == nil && params.replace == nil && params.type == nil && params.scope == nil && params.topic_key == nil {
+		write_tool_error(id, "provide at least one field to update")
+		return
+	}
+	updated, err := store.UpdateObservationForProject(s, target, expected, params)
 	if err != "" {
-		write_tool_error(id, err)
+		write_tool_error(id, cat("Failed to update memory: ", err))
 		return
 	}
 	text, _ := json_text(updated)

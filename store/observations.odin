@@ -481,36 +481,113 @@ PinObservation :: proc(s: ^STORE, id: i64, pinned: bool) -> string {
 	return ""
 }
 
-DeleteObservation :: proc(s: ^STORE, id: i64, hard: bool) -> string {
-	_, gerr := GetObservationIncludingDeleted(s, id)
-	if gerr != "" {
-		return gerr
+ERR_EXPECTED_PROJECT_REQUIRED :: "expected_project must be a valid non-empty project name"
+ERR_OBSERVATION_PROJECT_MISMATCH :: "expected_project does not match observation owner"
+
+// ValidateExpectedProject validates an explicit caller-owned assertion of a project, never a default (engram
+// store.ValidateExpectedProject): its normalized name, or ERR_EXPECTED_PROJECT_REQUIRED.
+ValidateExpectedProject :: proc(expected: string) -> (string, string) {
+	project_name, _ := util.NormalizeProject(expected)
+	if project_name == "" {
+		return "", ERR_EXPECTED_PROJECT_REQUIRED
 	}
-	if hard {
-		stmt, err := sqlite.prepare(s.db, "DELETE FROM observations WHERE id = ?")
-		if err != "" {
-			return err
-		}
-		defer sqlite.finalize(&stmt)
-		_ = sqlite.bind_int(&stmt, 1, id)
-		if _, serr := sqlite.step(&stmt); serr != "" {
-			return serr
-		}
-		return ""
+	return project_name, ""
+}
+
+// Whether observation id is owned by expected (normalized), read inside the caller's transaction; deleted rows
+// count only with include_deleted (a hard delete).
+@(private)
+check_observation_owner :: proc(s: ^STORE, id: i64, expected: string, include_deleted: bool) -> string {
+	sql := "SELECT ifnull(project, '') FROM observations WHERE id = ? AND deleted_at IS NULL"
+	if include_deleted {
+		sql = "SELECT ifnull(project, '') FROM observations WHERE id = ?"
 	}
-	stmt, err := sqlite.prepare(s.db, "UPDATE observations SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND deleted_at IS NULL")
+	stmt, err := sqlite.prepare(s.db, sql)
 	if err != "" {
 		return err
 	}
 	defer sqlite.finalize(&stmt)
 	_ = sqlite.bind_int(&stmt, 1, id)
-	if _, serr := sqlite.step(&stmt); serr != "" {
+	has_row, serr := sqlite.step(&stmt)
+	if serr != "" {
 		return serr
+	}
+	if !has_row {
+		return ERR_OBSERVATION_NOT_FOUND
+	}
+	owner, _ := util.NormalizeProject(sqlite.column_text(&stmt, 0))
+	if owner != expected {
+		return ERR_OBSERVATION_PROJECT_MISMATCH
 	}
 	return ""
 }
 
+DeleteObservation :: proc(s: ^STORE, id: i64, hard: bool) -> string {
+	return delete_observation(s, id, hard, nil)
+}
+
+// DeleteObservationForProject asserts ownership before soft or hard deletion in the same transaction (engram).
+DeleteObservationForProject :: proc(s: ^STORE, id: i64, expected: string, hard: bool) -> string {
+	project_name, err := ValidateExpectedProject(expected)
+	if err != "" {
+		return err
+	}
+	return delete_observation(s, id, hard, project_name)
+}
+
+@(private)
+delete_observation :: proc(s: ^STORE, id: i64, hard: bool, expected: Maybe(string)) -> string {
+	_, gerr := GetObservationIncludingDeleted(s, id)
+	if gerr != "" {
+		return gerr
+	}
+	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
+		return err
+	}
+	if owner, asserted := expected.?; asserted {
+		if cerr := check_observation_owner(s, id, owner, hard); cerr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return cerr
+		}
+	}
+	sql := "UPDATE observations SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND deleted_at IS NULL"
+	if hard {
+		sql = "DELETE FROM observations WHERE id = ?"
+	}
+	stmt, err := sqlite.prepare(s.db, sql)
+	if err != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return err
+	}
+	_ = sqlite.bind_int(&stmt, 1, id)
+	_, serr := sqlite.step(&stmt)
+	sqlite.finalize(&stmt)
+	if serr != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return serr
+	}
+	if cerr := sqlite.exec(s.db, "COMMIT"); cerr != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return cerr
+	}
+	return ""
+}
+
+// UpdateObservationForProject atomically asserts stored ownership and updates the row (engram).
+UpdateObservationForProject :: proc(s: ^STORE, id: i64, expected: string, p: UpdateObservationParams) -> (Observation, string) {
+	project_name, err := ValidateExpectedProject(expected)
+	if err != "" {
+		return {}, err
+	}
+	return update_observation(s, id, p, project_name)
+}
+
 UpdateObservation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams) -> (Observation, string) {
+	return update_observation(s, id, p, nil)
+}
+
+@(private)
+update_observation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams, expected: Maybe(string)) -> (Observation, string) {
 	obs, gerr := GetObservation(s, id)
 	if gerr != "" {
 		return {}, gerr
@@ -575,6 +652,12 @@ UpdateObservation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams) -> (Ob
 
 	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
 		return {}, err
+	}
+	if owner, asserted := expected.?; asserted {
+		if cerr := check_observation_owner(s, id, owner, false); cerr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return {}, cerr
+		}
 	}
 	if verr := capture_observation_version(s, s.db, id); verr != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")

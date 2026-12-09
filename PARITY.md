@@ -35,6 +35,9 @@ the source wins.
 | Pin / review / delete | ✅ | soft/hard delete, review list and mark-reviewed |
 | CLI | ✅ subset | see README |
 | MCP stdio | ✅ | 27 tools, newline JSON-RPC, tool schemas |
+| Prompt capture on save | ✅ | `capture_prompt` (default true): the prompt `mem_save_prompt` recorded for the session and project, kept once |
+| Owner assertions | ✅ | `mem_update`/`mem_delete` require `expected_project`, checked in the write's transaction |
+| Windows | ✅ | `winsqlite3`, console raw mode, `PATHEXT` lookup of agent CLIs, Ctrl+Break for `--watch`; `tui_smoke.py` needs a POSIX pty |
 
 ## Deferred / not yet ported
 
@@ -56,10 +59,6 @@ the source wins.
 - MCP results may wrap full observations in an `{"observation": …, "state": …}`
   object where the Go server returns a flatter shape. Tool names and argument
   contracts match.
-- `mem_save` does not yet implement automatic prompt capture (`capture_prompt`).
-- `mem_update`/`mem_delete` accept IDs directly; the Go implementation
-  additionally requires `expected_project` on public MCP calls. Ownership
-  assertions remain a hardening item.
 - Consolidation fingerprints are internally consistent but are not byte-for-byte
   identical to the Go v2 fingerprint.
 - Conflict scan uses local FTS similarity unless `--semantic` is set; the

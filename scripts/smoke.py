@@ -173,6 +173,24 @@ def main() -> int:
         assert kept == 1, kept
         assert bad == 0, bad
 
+        # mem_update and mem_delete require the caller to assert the owner, checked with the write (engram).
+        with sqlite3.connect(data_dir / "engram.db") as db:
+            cache_id = db.execute("select id from observations where title = 'Cache miss'").fetchone()[0]
+        owned = mcp(binary, data_dir, [
+            call(1, "mem_update", {"id": cache_id, "title": "Cache miss (case)"}),
+            call(2, "mem_update", {"id": cache_id, "expected_project": "other", "title": "Cache miss (case)"}),
+            call(3, "mem_update", {"id": cache_id, "expected_project": "ctxdb"}),
+            call(4, "mem_update", {"id": cache_id, "expected_project": "ctxdb", "title": "Cache miss (case)"}),
+            call(5, "mem_delete", {"id": cache_id, "expected_project": "other"}),
+            call(6, "mem_delete", {"id": cache_id, "expected_project": "ctxdb"}),
+        ])
+        assert "expected_project must be a valid non-empty project name" in tool_text(owned[0]), owned[0]
+        assert "Failed to update memory: expected_project does not match observation owner" in tool_text(owned[1]), owned[1]
+        assert "provide at least one field to update" in tool_text(owned[2]), owned[2]
+        assert "Cache miss (case)" in tool_text(owned[3]), owned[3]
+        assert "Failed to delete memory: expected_project does not match observation owner" in tool_text(owned[4]), owned[4]
+        assert tool_text(owned[5]) == "Memory #%d soft-deleted" % cache_id, owned[5]
+
         # Soft delete hides from search, hard delete removes the row.
         run(binary, data_dir, "delete", "2")
         out = run(binary, data_dir, "search", "Dedupe test")
