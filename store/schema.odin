@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS observations (
 	tool_name  TEXT,
 	project    TEXT,
 	scope      TEXT    NOT NULL DEFAULT 'project',
+	org        TEXT,
 	topic_key  TEXT,
 	normalized_hash TEXT,
 	revision_count INTEGER NOT NULL DEFAULT 1,
@@ -327,6 +328,10 @@ migrate :: proc(s: ^STORE) -> string {
 	if err := ensure_core_columns(s); err != "" {
 		return err
 	}
+	// Indexed once the column exists on every store, old ones included (engram 820c7ba).
+	if err := sqlite.exec(s.db, "CREATE INDEX IF NOT EXISTS idx_obs_org ON observations(org)"); err != "" {
+		return err
+	}
 	if err := sqlite.exec(s.db, FTS_TRIGGERS); err != "" {
 		return err
 	}
@@ -431,6 +436,7 @@ ensure_core_columns :: proc(s: ^STORE) -> string {
 	}{
 		{"sync_id", "TEXT"},
 		{"scope", "TEXT NOT NULL DEFAULT 'project'"},
+		{"org", "TEXT"}, // engram #776: a grouping axis orthogonal to scope, NULL by default
 		{"topic_key", "TEXT"},
 		{"normalized_hash", "TEXT"},
 		{"revision_count", "INTEGER NOT NULL DEFAULT 1"},

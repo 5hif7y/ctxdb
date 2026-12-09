@@ -210,6 +210,7 @@ tool_list :: proc() -> [dynamic]Tool {
 			"topic_key" = str_prop("Topic key for upserts (e.g. architecture/auth-model)"),
 			"project" = str_prop("Explicit project name"),
 			"operation_id" = str_prop("Optional replay-safe operation id"),
+			"org" = str_prop("Optional org — a free-text grouping axis orthogonal to scope. Overrides the org inherited from .engram/config.json for the current directory, if any."),
 			"capture_prompt" = bool_prop("Automatically capture the current user prompt when available. Omission defaults to true; false skips capture for automated saves. If present, must be a boolean; other values return capture_prompt must be a boolean before project resolution or writes."),
 		}, []string{"title"}),
 	})
@@ -223,6 +224,7 @@ tool_list :: proc() -> [dynamic]Tool {
 			"all_projects" = bool_prop("Search every project"),
 			"scope" = str_prop("Optional scope filter"),
 			"match_mode" = str_prop("all (default) or any"),
+			"org" = str_prop("Filter by org — a free-text grouping axis orthogonal to scope. Omit to apply no org filter."),
 			"limit" = int_prop("Max results (default 10)"),
 		}, []string{"query"}),
 	})
@@ -294,7 +296,9 @@ tool_list :: proc() -> [dynamic]Tool {
 	append(&tools, Tool{
 		name = "mem_list_projects",
 		description = "List every known project with observation, session, and prompt counts.",
-		inputSchema = schema(map[string]Property{}),
+		inputSchema = schema(map[string]Property{
+			"org" = str_prop("Filter by org — a free-text grouping axis orthogonal to scope. Omit to apply no org filter."),
+		}),
 	})
 	append(&tools, Tool{
 		name = "mem_timeline",
@@ -547,6 +551,10 @@ handle_tool_call :: proc(s: ^store.STORE, default_project: string, id: json.Valu
 			write_tool_error(id, err)
 			return
 		}
+		// An override never reads .engram/config.json: the org of the directory's config still shows (engram #776).
+		if result.source != project.SOURCE_CONFIG {
+			result.org = project.ConfigOrg(cwd)
+		}
 		text, _ := json_text(result)
 		write_tool_result(id, text)
 	case "mem_save":
@@ -584,7 +592,7 @@ handle_tool_call :: proc(s: ^store.STORE, default_project: string, id: json.Valu
 	case "mem_search_prompts":
 		handle_search_prompts(s, default_project, id, args)
 	case "mem_list_projects":
-		projects, err := store.ListProjectsWithStats(s)
+		projects, err := store.ListProjectsWithStats(s, strings.trim_space(arg_string(args, "org")))
 		if err != "" {
 			write_tool_error(id, err)
 			return
@@ -717,7 +725,13 @@ handle_save :: proc(s: ^store.STORE, default_project: string, id: json.Value, ar
 	if typ == "" {
 		typ = "manual"
 	}
+	// An org given wins; otherwise the nearest .engram/config.json's, however the project was resolved (engram #776).
+	org := strings.trim_space(arg_string(args, "org"))
+	if org == "" {
+		org = project.ConfigOrg(cwd)
+	}
 	result, aerr := store.AddObservation(s, store.AddObservationParams{
+		org = org,
 		session_id = session_id,
 		type = typ,
 		title = title,
@@ -766,6 +780,7 @@ handle_search :: proc(s: ^store.STORE, default_project: string, id: json.Value, 
 		limit = arg_int(args, "limit", 10),
 		// engram's name is match_mode; match stays as an alias for callers of earlier ctxdb.
 		match_mode = arg_string(args, "match_mode") if arg_present(args, "match_mode") else arg_string(args, "match"),
+		org = strings.trim_space(arg_string(args, "org")),
 	})
 	if serr != "" {
 		write_tool_error(id, serr)
@@ -786,6 +801,7 @@ handle_search :: proc(s: ^store.STORE, default_project: string, id: json.Value, 
 		cp.project = r.project
 		cp.topic_key = r.topic_key
 		cp.scope = r.scope
+		cp.org = r.org
 		cp.review_after = r.review_after
 		cp.pinned = r.pinned
 		cp.created_at = r.created_at
@@ -837,6 +853,11 @@ handle_session_start :: proc(s: ^store.STORE, default_project: string, id: json.
 	write_tool_result(id, cat("Session started: ", session_id))
 }
 
+summary_cwd :: proc() -> string {
+	cwd, _ := os.getwd(context.temp_allocator)
+	return cwd
+}
+
 handle_session_summary :: proc(s: ^store.STORE, default_project: string, id: json.Value, args: json.Object) {
 	session_id := arg_string(args, "session_id")
 	summary := arg_string(args, "summary")
@@ -852,6 +873,7 @@ handle_session_summary :: proc(s: ^store.STORE, default_project: string, id: jso
 		content = summary,
 		project = project_name,
 		scope = "project",
+		org = project.ConfigOrg(summary_cwd()), // no org argument: the config's is the only source (engram #776)
 	})
 	if aerr != "" {
 		write_tool_error(id, aerr)

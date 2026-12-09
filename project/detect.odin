@@ -31,6 +31,8 @@ SOURCE_ALL :: "all_projects"
 
 Config_File :: struct {
 	project_name: string `json:"project_name"`,
+	// engram #776: a free-text grouping label, trimmed and nothing more.
+	org:          string `json:"org"`,
 }
 
 Result :: struct {
@@ -38,6 +40,7 @@ Result :: struct {
 	source:  string,
 	path:    string,
 	warning: string,
+	org:     string `json:"org,omitempty"`, // of .engram/config.json, only when source is SOURCE_CONFIG
 }
 
 // detect resolves a project for dir, using an explicit request override when
@@ -127,6 +130,16 @@ Resolve :: proc(explicit: string, dir: string) -> (Result, string) {
 	return detect(dir, "")
 }
 
+// ConfigOrg is the org label of the nearest .engram/config.json for dir, as engram's InspectProject(cwd).Org: the
+// config's own when it decides the project there, "" otherwise or when it cannot be read.
+ConfigOrg :: proc(dir: string) -> string {
+	result, err := detect(dir, "")
+	if err != "" || result.source != SOURCE_CONFIG {
+		return ""
+	}
+	return result.org
+}
+
 // Resolve_all returns an empty project for explicit cross-project reads.
 Resolve_all :: proc(explicit: string) -> (string, string) {
 	if strings.trim_space(explicit) != "" {
@@ -153,7 +166,7 @@ resolve_config :: proc(cfg_path: string, dir: string) -> (Result, string) {
 		return {}, "invalid .engram/config.json: project_name is required"
 	}
 	normalized, warning := util.NormalizeProject(name)
-	return Result{project = normalized, source = SOURCE_CONFIG, path = dir, warning = warning}, ""
+	return Result{project = normalized, source = SOURCE_CONFIG, path = dir, warning = warning, org = strings.clone(strings.trim_space(cfg.org))}, ""
 }
 
 find_config :: proc(start_dir, stop_dir: string) -> (string, bool) {

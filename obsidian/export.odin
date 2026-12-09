@@ -13,12 +13,17 @@ import "../store"
 STATE_VERSION :: 1
 STATE_FILE :: ".engram-sync-state.json"
 
+// The state file engram's exporter keeps (internal/obsidian/state.go), the same file: every map is keyed by the
+// decimal observation ID or the session ID or the topic prefix. pending_retirements holds, by observation, the paths
+// of notes a run retired but could not remove yet: a rename, a delete, an org exclusion; they stay until a run removes
+// them, and never while a tracked live note owns the same path.
 Sync_State :: struct {
-	last_export_at: string            `json:"last_export_at"`,
-	files:          map[string]string `json:"files"`,
-	session_hubs:   map[string]string `json:"session_hubs"`,
-	topic_hubs:     map[string]string `json:"topic_hubs"`,
-	version:        int               `json:"version"`,
+	pending_retirements: map[string][dynamic]string `json:"pending_retirements,omitempty"`,
+	last_export_at:      string                     `json:"last_export_at"`,
+	files:               map[string]string          `json:"files"`,
+	session_hubs:        map[string]string          `json:"session_hubs"`,
+	topic_hubs:          map[string]string          `json:"topic_hubs"`,
+	version:             int                        `json:"version"`,
 }
 
 Export_Result :: struct {
@@ -77,7 +82,9 @@ Export :: proc(
 	since: string,
 	force: bool,
 	graph_mode: string,
+	org_arg := "",
 ) -> (Export_Result, string) {
+	org := strings.trim_space(org_arg) // engram 820c7ba: --org exports only that org's notes
 	if strings.trim_space(vault) == "" {
 		return {}, "--vault path is required"
 	}
@@ -105,10 +112,16 @@ Export :: proc(
 	defer delete(state.files)
 	defer delete(state.session_hubs)
 	defer delete(state.topic_hubs)
+	defer {
+		for _, paths in state.pending_retirements { delete(paths) }
+		delete(state.pending_retirements)
+	}
 	if force {
 		clear(&state.files)
 		clear(&state.session_hubs)
 		clear(&state.topic_hubs)
+		for _, paths in state.pending_retirements { delete(paths) }
+		clear(&state.pending_retirements)
 		state.last_export_at = ""
 	}
 
@@ -129,35 +142,65 @@ Export :: proc(
 	if cutoff == "" {
 		cutoff = state.last_export_at
 	}
+	// The store returns only the selected project's rows: what it does not return is still tracked on purpose.
 	full_scope := project_name == ""
 
+	// present: every observation of the scope the store still has, soft-deleted ones included. A tracked note whose
+	// ID is absent belonged to a hard-deleted observation, which only a full-scope run may conclude (engram #1900).
 	present := make(map[string]bool)
 	defer delete(present)
 	for obs in data.observations {
 		present[fmt.tprintf("%d", obs.id)] = true
 	}
+	// Where each note lived before this run, so a rename can retire the old file once files is overwritten.
+	tracked_paths := make(map[string]string)
+	defer delete(tracked_paths)
+	for key, rel in state.files {
+		tracked_paths[key] = rel
+	}
+	retire :: proc(state: ^Sync_State, key, rel: string) {
+		paths := state.pending_retirements[key]
+		append(&paths, rel)
+		state.pending_retirements[key] = paths
+	}
 
-	// Deleted observations and hard-deleted tracked IDs retire their notes.
+	// Deleted observations retire their notes.
 	for obs in data.observations {
 		if obs.deleted_at == "" {
 			continue
 		}
 		key := fmt.tprintf("%d", obs.id)
 		if rel, tracked := state.files[key]; tracked {
-			_ = remove_export_file(root, rel)
+			retire(&state, key, rel)
 			_, _ = delete_key(&state.files, key)
-			result.deleted += 1
 		}
 	}
+	// So do notes of hard-deleted observations, in a full-scope run.
 	if full_scope {
-		for key, rel in state.files {
-			if present[key] {
-				continue
+		gone := make([dynamic]string, context.temp_allocator)
+		for key in state.files {
+			if !present[key] {
+				append(&gone, key)
 			}
-			_ = remove_export_file(root, rel)
-			_, _ = delete_key(&state.files, key)
-			result.deleted += 1
 		}
+		for key in gone {
+			retire(&state, key, state.files[key])
+			_, _ = delete_key(&state.files, key)
+		}
+	}
+	// And notes that no longer match the filters: a narrower --org on a later run (engram #776). A foreign
+	// project's row keeps its tracking: the project scope is present's.
+	for obs in data.observations {
+		if obs.deleted_at != "" {
+			continue
+		}
+		key := fmt.tprintf("%d", obs.id)
+		rel, tracked := state.files[key]
+		if !present[key] || !tracked || matches_filters(obs, org) {
+			continue
+		}
+		retire(&state, key, rel)
+		_, _ = delete_key(&state.files, key)
 	}
 
 	session_refs := make(map[string][dynamic]Obs_Ref)
@@ -170,10 +213,15 @@ Export :: proc(
 		for _, refs in topic_refs { delete(refs) }
 		delete(topic_refs)
 	}
+	// What each hub still refers to, counted even when writing a note fails, so a live hub is never pruned.
+	live_sessions := make(map[string]int)
+	defer delete(live_sessions)
+	live_topics := make(map[string]int)
+	defer delete(live_topics)
 
 	count := 0
 	for obs in data.observations {
-		if obs.deleted_at != "" {
+		if obs.deleted_at != "" || !matches_filters(obs, org) {
 			continue
 		}
 		if limit > 0 && count >= limit {
@@ -186,6 +234,12 @@ Export :: proc(
 		slug := slugify(obs.title, obs.id)
 		rel := cat(project, "/", obs_type, "/", slug, ".md")
 		key := fmt.tprintf("%d", obs.id)
+		if obs.session_id != "" {
+			live_sessions[obs.session_id] += 1
+		}
+		if obs.topic_key != "" {
+			live_topics[topic_prefix(obs.topic_key)] += 1
+		}
 
 		if !force && cutoff != "" && obs.updated_at <= cutoff {
 			if old, tracked := state.files[key]; tracked && old == rel {
@@ -208,8 +262,10 @@ Export :: proc(
 			existed = true
 			unchanged := string(old_data) == content
 			delete(old_data)
-			if unchanged && state.files[key] == rel {
+			if unchanged {
+				// Tracked in case it was not (after --force), as engram does.
 				result.skipped += 1
+				state.files[key] = rel
 				add_hub_ref(&session_refs, &topic_refs, obs, slug)
 				count += 1
 				continue
@@ -219,13 +275,58 @@ Export :: proc(
 			append(&result.errors, os.error_string(werr))
 			continue
 		}
-		if old, tracked := state.files[key]; tracked && old != rel {
-			_ = remove_export_file(root, old)
-		}
 		state.files[key] = rel
 		if existed { result.updated += 1 } else { result.created += 1 }
 		add_hub_ref(&session_refs, &topic_refs, obs, slug)
 		count += 1
+	}
+
+	// A renamed note retires the path it had; then each pending path goes, unless a tracked live note owns it.
+	for key, rel in state.files {
+		if old, tracked := tracked_paths[key]; tracked && clean_rel(old) != clean_rel(rel) {
+			retire(&state, key, old)
+		}
+	}
+	{
+		owned := make(map[string]bool, context.temp_allocator)
+		for _, rel in state.files {
+			owned[clean_rel(rel)] = true
+		}
+		done := make([dynamic]string, context.temp_allocator)
+		for key, paths in state.pending_retirements {
+			if !full_scope && !present[key] {
+				continue // never infer project ownership from a stored path
+			}
+			remaining := make([dynamic]string)
+			seen := make(map[string]bool, context.temp_allocator)
+			for path in paths {
+				clean := clean_rel(path)
+				if seen[clean] {
+					continue
+				}
+				seen[clean] = true
+				if owned[clean] {
+					append(&remaining, path)
+					continue
+				}
+				if rerr := remove_export_file(root, path); rerr != "" {
+					append(&result.errors, rerr)
+					append(&remaining, path)
+					continue
+				}
+				result.deleted += 1
+			}
+			delete(paths)
+			if len(remaining) == 0 {
+				delete(remaining)
+				append(&done, key)
+			} else {
+				state.pending_retirements[key] = remaining
+			}
+		}
+		for key in done {
+			_, _ = delete_key(&state.pending_retirements, key)
+		}
 	}
 
 	// Session hubs.
@@ -241,12 +342,19 @@ Export :: proc(
 		state.session_hubs[session_id] = rel
 		result.hubs += 1
 	}
-	// Topic hubs (>=2 observations).
+	// Topic hubs (>=2 observations). Shared across projects: a scoped run creates a missing one but never replaces
+	// an existing one with only its own project's references (engram writeScopedTopicHub).
 	for prefix, refs in topic_refs {
 		if len(refs) < 2 { continue }
 		safe, _ := strings.replace_all(prefix, "/", "--")
 		rel := cat("_topics/", sanitize(safe), ".md")
 		abs, _ := filepath.join({root, rel})
+		if !full_scope {
+			if _, serr := os.stat(abs, context.allocator); serr == nil {
+				state.topic_hubs[prefix] = rel
+				continue
+			}
+		}
 		content := topic_hub_markdown(prefix, refs[:])
 		if werr := os.write_entire_file_from_string(abs, content); werr != nil {
 			append(&result.errors, os.error_string(werr))
@@ -256,18 +364,44 @@ Export :: proc(
 		result.hubs += 1
 	}
 
-	// Retire stale hubs in full-scope runs.
-	if full_scope {
-		for key, rel in state.session_hubs {
-			if _, live := session_refs[key]; live { continue }
-			_ = remove_export_file(root, rel)
-			_, _ = delete_key(&state.session_hubs, key)
+	// A session hub belongs to one project: a scoped run reconciles only the sessions it returned; one whose notes
+	// were all deleted or org-excluded loses its hub (engram #776, #1900).
+	scoped_sessions := make(map[string]bool)
+	defer delete(scoped_sessions)
+	for obs in data.observations {
+		if obs.session_id != "" {
+			scoped_sessions[obs.session_id] = true
+		}
+	}
+	{
+		stale := make([dynamic]string, context.temp_allocator)
+		for session_id in state.session_hubs {
+			if !full_scope && !scoped_sessions[session_id] { continue }
+			if live_sessions[session_id] > 0 { continue }
+			append(&stale, session_id)
+		}
+		for session_id in stale {
+			if rerr := remove_export_file(root, state.session_hubs[session_id]); rerr != "" {
+				append(&result.errors, rerr)
+				continue
+			}
+			_, _ = delete_key(&state.session_hubs, session_id)
 			result.deleted += 1
 		}
-		for key, rel in state.topic_hubs {
-			if refs, live := topic_refs[key]; live && len(refs) >= 2 { continue }
-			_ = remove_export_file(root, rel)
-			_, _ = delete_key(&state.topic_hubs, key)
+	}
+	// Topic hubs only in a full-scope run: a scoped one cannot see other projects' references.
+	if full_scope {
+		stale := make([dynamic]string, context.temp_allocator)
+		for prefix in state.topic_hubs {
+			if live_topics[prefix] >= 2 { continue }
+			append(&stale, prefix)
+		}
+		for prefix in stale {
+			if rerr := remove_export_file(root, state.topic_hubs[prefix]); rerr != "" {
+				append(&result.errors, rerr)
+				continue
+			}
+			_, _ = delete_key(&state.topic_hubs, prefix)
 			result.deleted += 1
 		}
 	}
@@ -393,6 +527,7 @@ slugify :: proc(title: string, id: i64) -> string {
 
 read_state :: proc(path: string) -> (Sync_State, string) {
 	state := Sync_State{
+		pending_retirements = make(map[string][dynamic]string),
 		files = make(map[string]string),
 		session_hubs = make(map[string]string),
 		topic_hubs = make(map[string]string),
@@ -407,6 +542,7 @@ read_state :: proc(path: string) -> (Sync_State, string) {
 		return {}, "invalid Obsidian sync state"
 	}
 	if state.files == nil { state.files = make(map[string]string) }
+	if state.pending_retirements == nil { state.pending_retirements = make(map[string][dynamic]string) }
 	if state.session_hubs == nil { state.session_hubs = make(map[string]string) }
 	if state.topic_hubs == nil { state.topic_hubs = make(map[string]string) }
 	return state, ""
@@ -444,15 +580,34 @@ write_graph_config :: proc(vault, mode: string) -> string {
 	return ""
 }
 
+// Removes a note under root; a note already gone is no error (engram removeExportFile). The containment check
+// uses the platform separator: with "/" every removal on Windows was refused as unsafe and silently skipped.
 remove_export_file :: proc(root, rel: string) -> string {
 	abs, _ := filepath.join({root, rel})
 	clean_root, _ := filepath.clean(root)
 	clean_abs, _ := filepath.clean(abs)
-	if !strings.has_prefix(clean_abs, cat(clean_root, "/")) {
-		return "unsafe export path rejected"
+	if !strings.has_prefix(clean_abs, cat(clean_root, filepath.SEPARATOR_STRING)) {
+		return cat("unsafe path rejected (would escape export root): ", clean_abs)
 	}
-	_ = os.remove(clean_abs)
+	if err := os.remove(clean_abs); err != nil && os.exists(clean_abs) {
+		return cat("delete ", clean_abs, ": ", os.error_string(err))
+	}
 	return ""
+}
+
+// A stored relative path in one spelling, to compare paths as engram's filepath.Clean does.
+clean_rel :: proc(rel: string) -> string {
+	clean, _ := filepath.clean(rel, context.temp_allocator)
+	return clean
+}
+
+// Whether an observation passes the org filter (engram matchesFilters; the project filter is the store's).
+matches_filters :: proc(obs: store.Backup_Observation, org: string) -> bool {
+	if org == "" {
+		return true
+	}
+	obs_org, _ := obs.org.?
+	return obs_org == org
 }
 
 ensure_dir :: proc(path: string) -> string {

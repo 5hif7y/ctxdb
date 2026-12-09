@@ -392,6 +392,107 @@ def main() -> int:
         finally:
             shutil.rmtree(vault, ignore_errors=True)
 
+        # ── org (engram 820c7ba): a grouping axis orthogonal to scope ───────
+        org_dir = Path(tempfile.mkdtemp(prefix="ctxdb-org-"))
+        try:
+            def ctx(*args, cwd=ROOT):
+                env = dict(os.environ)
+                env["ENGRAM_DATA_DIR"] = str(org_dir)
+                return subprocess.run([str(binary), *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=30)
+            assert ctx("save", "Org note", "same body", "--project", "orgtest", "--org", " acme ").returncode == 0
+            assert ctx("save", "Org note", "same body", "--project", "orgtest", "--org", "beta").returncode == 0
+            assert ctx("save", "Org note", "same body", "--project", "orgtest", "--org", "acme").returncode == 0
+            with sqlite3.connect(org_dir / "engram.db") as db:
+                rows = db.execute("select org, duplicate_count from observations where title = 'Org note' order by org").fetchall()
+            assert rows == [("acme", 2), ("beta", 1)], rows  # dedupe is per org; the org is trimmed
+            missing = ctx("save", "x", "y", "--project", "orgtest", "--org")
+            assert missing.returncode != 0 and "error: --org requires a value" in missing.stderr, missing.stderr
+            found = ctx("search", "same body", "--project", "orgtest", "--org", "acme")
+            assert "Found 1 memories" in found.stdout and " | org: acme" in found.stdout, found.stdout
+            listed = ctx("projects", "list", "--org", "acme")
+            assert "Projects (1) — org: acme" in listed.stdout, listed.stdout
+            assert "No projects yet." in ctx("projects", "list", "--org", "nobody").stdout
+            # The config's org, when --org is not given, however the project resolves.
+            repo = Path(tempfile.mkdtemp(prefix="ctxdb-orgrepo-"))
+            try:
+                (repo / ".git").mkdir()
+                (repo / ".engram").mkdir()
+                (repo / ".engram" / "config.json").write_text('{"project_name": "cfgproj", "org": "  cfgorg "}')
+                assert ctx("save", "Config org", "from the config", cwd=repo).returncode == 0
+                assert ctx("save", "Override org", "flag wins", "--org", "flagorg", cwd=repo).returncode == 0
+            finally:
+                shutil.rmtree(repo, ignore_errors=True)
+            with sqlite3.connect(org_dir / "engram.db") as db:
+                assert db.execute("select org from observations where title = 'Config org'").fetchone()[0] == "cfgorg"
+                assert db.execute("select org from observations where title = 'Override org'").fetchone()[0] == "flagorg"
+            # MCP: search and project list filter by org; search entries carry it.
+            env_backup = data_dir
+            org_mcp = mcp(binary, org_dir, [
+                call(1, "mem_search", {"query": "same body", "project": "orgtest", "org": "beta"}),
+                call(2, "mem_list_projects", {"org": "cfgorg"}),
+            ])
+            hits = json.loads(tool_text(org_mcp[0]))
+            assert len(hits) == 1 and hits[0]["org"] == "beta", hits
+            names = [p["name"] for p in json.loads(tool_text(org_mcp[1]))]
+            assert names == ["cfgproj"], names
+            # A backup carries org; one that omits it keeps the stored org, one that carries it wins.
+            backup = org_dir / "backup.json"
+            ctx("export", str(backup), "--all")
+            data = json.loads(backup.read_text())
+            acme = next(o for o in data["observations"] if o.get("org") == "acme")
+            acme.pop("org")
+            acme["updated_at"] = "2999-01-01 00:00:00"
+            beta = next(o for o in data["observations"] if o.get("org") == "beta")
+            beta["org"] = "gamma"
+            beta["updated_at"] = "2999-01-01 00:00:00"
+            backup.write_text(json.dumps(data))
+            assert ctx("import", str(backup)).returncode == 0
+            with sqlite3.connect(org_dir / "engram.db") as db:
+                orgs = sorted(r[0] for r in db.execute("select org from observations where title = 'Org note'"))
+            assert orgs == ["acme", "gamma"], orgs
+
+            # Obsidian: --org exports only its notes; a later run with another org retires the first's.
+            org_vault = Path(tempfile.mkdtemp(prefix="ctxdb-orgvault-"))
+            try:
+                assert ctx("obsidian-export", "--vault", str(org_vault), "--project", "orgtest", "--org", "acme").returncode == 0
+                notes = sorted(n.name for n in org_vault.rglob("*.md") if "_sessions" not in str(n) and "_topics" not in str(n))
+                assert len(notes) == 1, notes
+                first = notes[0]
+                assert ctx("obsidian-export", "--vault", str(org_vault), "--project", "orgtest", "--org", "gamma").returncode == 0
+                notes = sorted(n.name for n in org_vault.rglob("*.md") if "_sessions" not in str(n) and "_topics" not in str(n))
+                assert len(notes) == 1 and notes[0] != first, (first, notes)
+            finally:
+                shutil.rmtree(org_vault, ignore_errors=True)
+        finally:
+            shutil.rmtree(org_dir, ignore_errors=True)
+
+        # ── Obsidian pending retirements (engram exporter): a renamed note's old path is retired; one that cannot
+        # be removed yet stays pending in the state file, and goes once it can.
+        retire_vault = Path(tempfile.mkdtemp(prefix="ctxdb-retire-"))
+        try:
+            run(binary, data_dir, "obsidian-export", "--vault", str(retire_vault), "--all")
+            state_path = retire_vault / "engram" / ".engram-sync-state.json"
+            state = json.loads(state_path.read_text())
+            obs_key, old_rel = next(iter(state["files"].items()))
+            assert "pending_retirements" not in state, state.keys()
+            with sqlite3.connect(data_dir / "engram.db") as db:
+                db.execute("update observations set title = 'Renamed for retirement', updated_at = '2999-01-01 00:00:00' where id = ?", (int(obs_key),))
+                db.commit()
+            old_file = retire_vault / "engram" / old_rel
+            old_file.unlink()
+            old_file.mkdir()
+            (old_file / "blocker.txt").write_text("not a note")
+            run(binary, data_dir, "obsidian-export", "--vault", str(retire_vault), "--all")
+            state = json.loads(state_path.read_text())
+            assert state["pending_retirements"][obs_key] == [old_rel], state.get("pending_retirements")
+            assert state["files"][obs_key] != old_rel
+            shutil.rmtree(old_file)
+            run(binary, data_dir, "obsidian-export", "--vault", str(retire_vault), "--all")
+            state = json.loads(state_path.read_text())
+            assert not state.get("pending_retirements"), state.get("pending_retirements")
+        finally:
+            shutil.rmtree(retire_vault, ignore_errors=True)
+
         # ── Agent setup: print-only snippets + portable skill ───────────────
         out = run(binary, data_dir, "setup")
         assert "generic" in out and "claude-code" in out and "print-only" in out, out
@@ -546,6 +647,19 @@ def main() -> int:
                 assert json.loads(response.read())["status"] == "saved"
             with urllib.request.urlopen(base + "/search?q=HTTP&all_projects=true", timeout=2) as response:
                 assert len(json.loads(response.read())) >= 1
+            # org over HTTP (engram 820c7ba, 0efd6ad, a4e8592): /projects?org= and /search?org= filter, trimmed.
+            with sqlite3.connect(data_dir / "engram.db") as db:
+                db.execute("insert into observations (sync_id, session_id, type, title, content, project, scope, org, normalized_hash) values ('obs-http-org', 'capture-session', 'manual', 'Httporg note', 'zeta body', 'httpproj', 'project', 'httporg', 'h2')")
+                db.commit()
+            with urllib.request.urlopen(base + "/projects?org=%20httporg%20", timeout=2) as response:
+                assert [p["name"] for p in json.loads(response.read())] == ["httpproj"]
+            with urllib.request.urlopen(base + "/search?q=Httporg&all_projects=true&org=httporg", timeout=2) as response:
+                hits = json.loads(response.read())
+                assert len(hits) == 1 and hits[0]["org"] == "httporg", hits
+            with urllib.request.urlopen(base + "/search?q=Httporg&all_projects=true&org=other", timeout=2) as response:
+                assert json.loads(response.read()) == []
+            with urllib.request.urlopen(base + "/project/current", timeout=2) as response:
+                assert "org" not in json.loads(response.read())
             with urllib.request.urlopen(base + "/conflicts?project=ctxdb", timeout=2) as response:
                 assert isinstance(json.loads(response.read()), list)
         finally:

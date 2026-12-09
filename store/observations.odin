@@ -9,7 +9,11 @@ import "../util"
 OBS_COLUMNS :: `o.id, ifnull(o.sync_id, ''), o.session_id, o.type, o.title, o.content,
 	ifnull(o.tool_name, ''), ifnull(o.project, ''), o.scope, ifnull(o.topic_key, ''),
 	o.revision_count, o.duplicate_count, ifnull(o.last_seen_at, ''), ifnull(o.review_after, ''),
-	o.pinned, o.created_at, o.updated_at, ifnull(o.deleted_at, ''), ifnull(o.superseded_by_sync_id, '')`
+	o.pinned, o.created_at, o.updated_at, ifnull(o.deleted_at, ''), ifnull(o.superseded_by_sync_id, ''),
+	ifnull(o.org, '')`
+
+// Columns of OBS_COLUMNS: a reader of a further column takes it from here on.
+OBS_COLUMN_COUNT :: 20
 
 review_after_months :: proc(typ: string) -> int {
 	switch strings.to_lower(strings.trim_space(typ)) {
@@ -45,6 +49,7 @@ scan_observation :: proc(stmt: ^sqlite.STMT, offset := 0) -> Observation {
 	o.updated_at = sqlite.column_text(stmt, offset + 16)
 	o.deleted_at = sqlite.column_text(stmt, offset + 17)
 	o.superseded_by_sync_id = sqlite.column_text(stmt, offset + 18)
+	o.org = sqlite.column_text(stmt, offset + 19)
 	return o
 }
 
@@ -58,6 +63,8 @@ bind_nullable :: proc(stmt: ^sqlite.STMT, index: int, value: string) -> string {
 // AddObservation implements topic upserts, exact dedupe, review scheduling,
 // and the optional operation ledger.
 AddObservation :: proc(s: ^STORE, p: AddObservationParams) -> (AddObservationResult, string) {
+	p := p
+	p.org = strings.trim_space(p.org)
 	title := util.StripPrivateTags(p.title)
 	content_stripped := util.StripPrivateTags(p.content)
 	content, _ := util.TruncateContent(content_stripped, s.cfg.max_observation_length)
@@ -148,6 +155,7 @@ add_observation_tx :: proc(
 			WHERE topic_key = ?
 			  AND ifnull(project, '') = ifnull(?, '')
 			  AND scope = ?
+			  AND ifnull(org, '') = ifnull(?, '')
 			  AND deleted_at IS NULL
 			ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
 			LIMIT 1`)
@@ -158,6 +166,7 @@ add_observation_tx :: proc(
 		_ = sqlite.bind_text(&stmt, 1, topic_key)
 		_ = bind_nullable(&stmt, 2, project_name)
 		_ = sqlite.bind_text(&stmt, 3, scope)
+		_ = bind_nullable(&stmt, 4, p.org)
 		has_row, serr := sqlite.step(&stmt)
 		if serr != "" {
 			return serr
@@ -170,7 +179,7 @@ add_observation_tx :: proc(
 			upd, uerr := sqlite.prepare(db, `
 				UPDATE observations
 				SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?,
-				    topic_key = ?, normalized_hash = ?,
+				    org = ?, topic_key = ?, normalized_hash = ?,
 				    revision_count = revision_count + 1,
 				    last_seen_at = datetime('now'), updated_at = datetime('now')
 				WHERE id = ?`)
@@ -183,9 +192,10 @@ add_observation_tx :: proc(
 			_ = sqlite.bind_text(&upd, 3, title)
 			_ = sqlite.bind_text(&upd, 4, content)
 			_ = bind_nullable(&upd, 5, p.tool_name)
-			_ = sqlite.bind_text(&upd, 6, topic_key)
-			_ = sqlite.bind_text(&upd, 7, norm_hash)
-			_ = sqlite.bind_int(&upd, 8, existing_id)
+			_ = bind_nullable(&upd, 6, p.org)
+			_ = sqlite.bind_text(&upd, 7, topic_key)
+			_ = sqlite.bind_text(&upd, 8, norm_hash)
+			_ = sqlite.bind_int(&upd, 9, existing_id)
 			if _, step_err := sqlite.step(&upd); step_err != "" {
 				return step_err
 			}
@@ -201,6 +211,7 @@ add_observation_tx :: proc(
 		WHERE normalized_hash = ?
 		  AND ifnull(project, '') = ifnull(?, '')
 		  AND scope = ?
+		  AND ifnull(org, '') = ifnull(?, '')
 		  AND type = ?
 		  AND title = ?
 		  AND deleted_at IS NULL
@@ -214,9 +225,10 @@ add_observation_tx :: proc(
 	_ = sqlite.bind_text(&dedupe, 1, norm_hash)
 	_ = bind_nullable(&dedupe, 2, project_name)
 	_ = sqlite.bind_text(&dedupe, 3, scope)
-	_ = sqlite.bind_text(&dedupe, 4, p.type)
-	_ = sqlite.bind_text(&dedupe, 5, title)
-	_ = sqlite.bind_text(&dedupe, 6, window)
+	_ = bind_nullable(&dedupe, 4, p.org)
+	_ = sqlite.bind_text(&dedupe, 5, p.type)
+	_ = sqlite.bind_text(&dedupe, 6, title)
+	_ = sqlite.bind_text(&dedupe, 7, window)
 	has_row, serr := sqlite.step(&dedupe)
 	if serr != "" {
 		return serr
@@ -244,8 +256,8 @@ add_observation_tx :: proc(
 	ins, ierr := sqlite.prepare(db, `
 		INSERT INTO observations
 		(sync_id, session_id, type, title, content, tool_name, project, scope, topic_key,
-		 normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), datetime('now'))`)
+		 normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at, org)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), datetime('now'), ?)`)
 	if ierr != "" {
 		return ierr
 	}
@@ -260,6 +272,7 @@ add_observation_tx :: proc(
 	_ = sqlite.bind_text(&ins, 8, scope)
 	_ = bind_nullable(&ins, 9, topic_key)
 	_ = sqlite.bind_text(&ins, 10, norm_hash)
+	_ = bind_nullable(&ins, 11, p.org)
 	if _, step_err := sqlite.step(&ins); step_err != "" {
 		return step_err
 	}

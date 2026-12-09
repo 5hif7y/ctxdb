@@ -13,6 +13,7 @@ import "core:strconv"
 import "core:strings"
 
 import "../llm"
+import "../project"
 import "../store"
 
 cat :: proc(parts: ..string) -> string {
@@ -370,7 +371,8 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		}
 		return json_ok(stats)
 	case path == "/projects" && req.method == "GET":
-		projects, err := store.ListProjectsWithStats(s)
+		// engram 820c7ba: ?org= (trimmed) scopes the list; blank lists all.
+		projects, err := store.ListProjectsWithStats(s, strings.trim_space(query_string(req, "org")))
 		if err != "" {
 			return json_error(500, err)
 		}
@@ -382,7 +384,11 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		if err != "" {
 			return json_error(422, err)
 		}
-		return json_ok(struct{ project: string `json:"project"` }{project = project_name})
+		// The org of the directory's .engram/config.json, when set, even under a process override (engram a4e8592).
+		return json_ok(struct {
+			project: string `json:"project"`,
+			org:     string `json:"org,omitempty"`,
+		}{project = project_name, org = project.ConfigOrg(cwd)})
 	case path == "/topic-keys/suggest" && req.method == "POST":
 		body: struct {
 			type:    string `json:"type"`,
@@ -601,6 +607,7 @@ handle_search :: proc(s: ^store.STORE, req: Request, default_project: string) ->
 		type = query_string(req, "type"), project = project_name,
 		scope = query_string(req, "scope"), limit = query_int(req, "limit", 10),
 		match_mode = query_string(req, "match_mode") if query_string(req, "match_mode") != "" else query_string(req, "match"),
+		org = strings.trim_space(query_string(req, "org")), // engram 0efd6ad: blank is no filter
 	})
 	if err != "" {
 		return json_error(400, err)

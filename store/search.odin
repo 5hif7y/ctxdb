@@ -29,6 +29,7 @@ scan_search_result :: proc(stmt: ^sqlite.STMT) -> SearchResult {
 	sr.tool_name = base.tool_name
 	sr.project = base.project
 	sr.scope = base.scope
+	sr.org = base.org
 	sr.topic_key = base.topic_key
 	sr.revision_count = base.revision_count
 	sr.duplicate_count = base.duplicate_count
@@ -39,7 +40,7 @@ scan_search_result :: proc(stmt: ^sqlite.STMT) -> SearchResult {
 	sr.updated_at = base.updated_at
 	sr.deleted_at = base.deleted_at
 	sr.superseded_by_sync_id = base.superseded_by_sync_id
-	sr.rank = sqlite.column_double(stmt, 19)
+	sr.rank = sqlite.column_double(stmt, OBS_COLUMN_COUNT)
 	return sr
 }
 
@@ -60,6 +61,8 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 			return nil, verr
 		}
 	}
+	opts := opts
+	opts.org = strings.trim_space(opts.org) // engram 0efd6ad: trimmed; blank is no filter
 	project_name, _ := util.NormalizeProject(opts.project)
 	limit := opts.limit
 	if limit <= 0 {
@@ -85,6 +88,9 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 		if opts.scope != "" {
 			sql = cat(sql, " AND o.scope = ?")
 		}
+		if opts.org != "" {
+			sql = cat(sql, " AND o.org = ?")
+		}
 		sql = cat(sql, " ORDER BY o.updated_at DESC LIMIT ?")
 		stmt, err := sqlite.prepare(s.db, sql)
 		if err == "" {
@@ -101,6 +107,10 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 			}
 			if opts.scope != "" {
 				_ = sqlite.bind_text(&stmt, idx, util.NormalizeScope(opts.scope))
+				idx += 1
+			}
+			if opts.org != "" {
+				_ = sqlite.bind_text(&stmt, idx, opts.org)
 				idx += 1
 			}
 			_ = sqlite.bind_int(&stmt, idx, i64(limit))
@@ -206,6 +216,9 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	if opts.scope != "" {
 		sql = cat(sql, " AND o.scope = ?")
 	}
+	if opts.org != "" {
+		sql = cat(sql, " AND o.org = ?")
+	}
 	sql = cat(sql, " ORDER BY ", composite_rank, " ASC, COALESCE(NULLIF(o.sync_id, ''), printf('%020d', o.id)) ASC, o.id ASC LIMIT ?")
 
 	stmt, err := sqlite.prepare(s.db, sql)
@@ -226,6 +239,10 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	}
 	if opts.scope != "" {
 		_ = sqlite.bind_text(&stmt, idx, util.NormalizeScope(opts.scope))
+		idx += 1
+	}
+	if opts.org != "" {
+		_ = sqlite.bind_text(&stmt, idx, opts.org)
 		idx += 1
 	}
 	_ = sqlite.bind_int(&stmt, idx, i64(limit))
@@ -259,6 +276,9 @@ search_like :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name:
 	if opts.scope != "" {
 		sql = cat(sql, " AND o.scope = ?")
 	}
+	if opts.org != "" {
+		sql = cat(sql, " AND o.org = ?")
+	}
 	sql = cat(sql, " ORDER BY datetime(o.updated_at) DESC, o.id DESC LIMIT ?")
 
 	stmt, err := sqlite.prepare(s.db, sql)
@@ -284,6 +304,10 @@ search_like :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name:
 	}
 	if opts.scope != "" {
 		_ = sqlite.bind_text(&stmt, idx, util.NormalizeScope(opts.scope))
+		idx += 1
+	}
+	if opts.org != "" {
+		_ = sqlite.bind_text(&stmt, idx, opts.org)
 		idx += 1
 	}
 	_ = sqlite.bind_int(&stmt, idx, i64(limit))
@@ -322,6 +346,7 @@ AsObservation :: proc(r: SearchResult) -> Observation {
 	o.tool_name = r.tool_name
 	o.project = r.project
 	o.scope = r.scope
+	o.org = r.org
 	o.topic_key = r.topic_key
 	o.revision_count = r.revision_count
 	o.duplicate_count = r.duplicate_count

@@ -51,6 +51,7 @@ Observation :: struct {
 	tool_name:             string `json:"tool_name,omitempty"`,
 	project:               string `json:"project,omitempty"`,
 	scope:                 string `json:"scope"`,
+	org:                   string `json:"org,omitempty"`, // engram #776: free-text grouping axis orthogonal to scope; "" unset
 	topic_key:             string `json:"topic_key,omitempty"`,
 	revision_count:        int    `json:"revision_count"`,
 	duplicate_count:       int    `json:"duplicate_count"`,
@@ -94,6 +95,7 @@ SearchPreviewResult :: struct {
 	project:      string `json:"project,omitempty"`,
 	topic_key:    string `json:"topic_key,omitempty"`,
 	scope:        string `json:"scope"`,
+	org:          string `json:"org,omitempty"`,
 	review_after: string `json:"review_after,omitempty"`,
 	pinned:       bool   `json:"-"`,
 	created_at:   string `json:"created_at"`,
@@ -134,6 +136,7 @@ SearchOptions :: struct {
 	scope:      string,
 	limit:      int,
 	match_mode: string, // "" | "all" | "any"
+	org:        string, // "" no filter
 }
 
 AddObservationParams :: struct {
@@ -146,6 +149,7 @@ AddObservationParams :: struct {
 	scope:        string,
 	topic_key:    string,
 	operation_id: string,
+	org:          string, // trimmed; "" stores NULL
 }
 
 AddObservationResult :: struct {

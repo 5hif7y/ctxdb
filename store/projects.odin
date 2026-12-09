@@ -123,7 +123,11 @@ ListProjectNames :: proc(s: ^STORE) -> ([]string, string) {
 	return exact_slice(out), ""
 }
 
-ListProjectsWithStats :: proc(s: ^STORE) -> ([]ProjectStats, string) {
+// ListProjectsWithStats returns every project with its counts. With an org (engram 820c7ba), observation counts are
+// those of that org and only projects with at least one of its observations are listed: sessions and prompts have no
+// org of their own, so they only enrich projects the org selects.
+ListProjectsWithStats :: proc(s: ^STORE, org_arg := "") -> ([]ProjectStats, string) {
+	org := strings.trim_space(org_arg)
 	names, err := ListProjectNames(s)
 	if err != "" {
 		return nil, err
@@ -137,11 +141,18 @@ ListProjectsWithStats :: proc(s: ^STORE) -> ([]ProjectStats, string) {
 	defer delete(sess_count)
 	defer delete(prompt_count)
 
-	collect_counts(s, "SELECT project, COUNT(*) FROM observations WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL GROUP BY project", &obs_count)
+	if org == "" {
+		collect_counts(s, "SELECT project, COUNT(*) FROM observations WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL GROUP BY project", &obs_count)
+	} else {
+		collect_counts(s, "SELECT project, COUNT(*) FROM observations WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL AND org = ? GROUP BY project", &obs_count, org)
+	}
 	collect_counts(s, "SELECT project, COUNT(*) FROM sessions WHERE project IS NOT NULL AND project != '' GROUP BY project", &sess_count)
 	collect_counts(s, "SELECT project, COUNT(*) FROM user_prompts WHERE project IS NOT NULL AND project != '' GROUP BY project", &prompt_count)
 
 	for name in names {
+		if org != "" && obs_count[name] == 0 {
+			continue
+		}
 		ps: ProjectStats
 		ps.name = name
 		ps.observation_count = obs_count[name]
@@ -372,12 +383,15 @@ normalize_topic_segment :: proc(s: string) -> string {
 	return out
 }
 
-collect_counts :: proc(s: ^STORE, query: string, target: ^map[string]int) {
+collect_counts :: proc(s: ^STORE, query: string, target: ^map[string]int, binds: ..string) {
 	stmt, qerr := sqlite.prepare(s.db, query)
 	if qerr != "" {
 		return
 	}
 	defer sqlite.finalize(&stmt)
+	for value, i in binds {
+		_ = sqlite.bind_text(&stmt, i + 1, value)
+	}
 	for {
 		has, serr := sqlite.step(&stmt)
 		if serr != "" || !has {

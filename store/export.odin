@@ -18,6 +18,9 @@ Backup_Observation :: struct {
 	tool_name:             string `json:"tool_name,omitempty"`,
 	project:               string `json:"project,omitempty"`,
 	scope:                 string `json:"scope"`,
+	// engram #776: absent (nil) in a backup from before org existed, which keeps the stored org on import; a value,
+	// even "", wins.
+	org:                   Maybe(string) `json:"org,omitempty"`,
 	topic_key:             string `json:"topic_key,omitempty"`,
 	revision_count:        int    `json:"revision_count"`,
 	duplicate_count:       int    `json:"duplicate_count"`,
@@ -68,6 +71,7 @@ backup_observation :: proc(obs: Observation) -> Backup_Observation {
 		tool_name = obs.tool_name,
 		project = obs.project,
 		scope = obs.scope,
+		org = obs.org if obs.org != "" else nil,
 		topic_key = obs.topic_key,
 		revision_count = obs.revision_count,
 		duplicate_count = obs.duplicate_count,
@@ -327,7 +331,7 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 				    project = ?, scope = ?, topic_key = ?, normalized_hash = ?,
 				    revision_count = ?, duplicate_count = ?, last_seen_at = ?,
 				    review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ?,
-				    superseded_by_sync_id = ?
+				    superseded_by_sync_id = ?, org = ?
 				WHERE id = ?`)
 			if uerr != "" {
 				_ = sqlite.exec(s.db, "ROLLBACK")
@@ -351,7 +355,12 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 			_ = sqlite.bind_text(&upd, 16, obs.updated_at)
 			_ = bind_nullable(&upd, 17, obs.deleted_at)
 			_ = bind_nullable(&upd, 18, obs.superseded_by_sync_id)
-			_ = sqlite.bind_int(&upd, 19, existing.id)
+			if org, carried := obs.org.?; carried {
+				_ = sqlite.bind_text(&upd, 19, org)
+			} else {
+				_ = bind_nullable(&upd, 19, existing.org)
+			}
+			_ = sqlite.bind_int(&upd, 20, existing.id)
 			_, ude := sqlite.step(&upd)
 			sqlite.finalize(&upd)
 			if ude != "" {
@@ -365,8 +374,8 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 			INSERT INTO observations
 				(sync_id, session_id, type, title, content, tool_name, project, scope, topic_key,
 				 normalized_hash, revision_count, duplicate_count, last_seen_at, review_after,
-				 pinned, created_at, updated_at, deleted_at, superseded_by_sync_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+				 pinned, created_at, updated_at, deleted_at, superseded_by_sync_id, org)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if ierr != "" {
 			_ = sqlite.exec(s.db, "ROLLBACK")
 			return result, ierr
@@ -390,6 +399,11 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 		_ = sqlite.bind_text(&ins, 17, obs.updated_at)
 		_ = bind_nullable(&ins, 18, obs.deleted_at)
 		_ = bind_nullable(&ins, 19, obs.superseded_by_sync_id)
+		if org, carried := obs.org.?; carried {
+			_ = sqlite.bind_text(&ins, 20, org)
+		} else {
+			_ = sqlite.bind_null(&ins, 20)
+		}
 		_, serr := sqlite.step(&ins)
 		sqlite.finalize(&ins)
 		if serr != "" {

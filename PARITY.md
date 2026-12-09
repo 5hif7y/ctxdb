@@ -25,7 +25,8 @@ the source wins.
 | Export / import | ✅ core | Engram backup shape 0.2.0; stale/duplicate handling |
 | Local git sync | ✅ core | gzipped content-addressed chunks + manifest + synced-chunk tracking; cloud mutations deferred |
 | Compatibility / migrate-copy | ✅ | read-only inspection and `VACUUM INTO` copy migration |
-| Obsidian export | ✅ | incremental state, markdown notes/frontmatter, session/topic hubs, graph.json preserve/force/skip, polling `--watch` |
+| Obsidian export | ✅ | incremental state (the same file as engram's: decimal-ID keys, `pending_retirements`), markdown notes/frontmatter, session/topic hubs (session hubs pruned within a scoped run, topic hubs only on full scope; a scoped run never replaces a shared topic hub), `--org`, graph.json preserve/force/skip, polling `--watch` |
+| Org grouping axis | ✅ | engram 820c7ba, 0efd6ad, a4e8592: `observations.org` + index; save/upsert/dedupe per org; search, project list, CLI `--org`, MCP `org`, HTTP `?org=`, `/project/current` and `mem_current_project` org; config `org`; backups keep the stored org when they omit it |
 | HTTP serve API | ✅ subset | local JSON routes for sessions, observations, search, context, prompts, stats, export/import, conflicts, review, passive, consolidate |
 | Project maintenance | ✅ core | merge variants, prune empty projects, delete session/prompt/project |
 | Context | ✅ | sessions, prompts, pinned, recent unpinned observations |
@@ -63,8 +64,9 @@ the source wins.
   identical to the Go v2 fingerprint.
 - Conflict scan uses local FTS similarity unless `--semantic` is set; the
   semantic path shells out to an external agent CLI.
-- The Obsidian state file uses string observation IDs (Go uses numeric keys);
-  the vault layout and hub names match, but the state file is not interchangeable.
+- The Obsidian exporter does not compare physical file identities (Go `os.SameFile`) before
+  retiring a path: a case-only alias of a live note is protected only by its cleaned path.
+- An explicit empty `org` in a backup imports as `''`, but exports back omitted (as NULL does).
 - `setup` is print-only and skill-oriented for most hosts, unlike Go's
   per-agent installers. `setup pi` is the exception: it writes Pi's user
   `mcp.json` and skill, preserving unrelated configuration.

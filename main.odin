@@ -10,6 +10,7 @@ import "core:time"
 import "llm"
 import "mcp"
 import "obsidian"
+import "project"
 import "server"
 import "setup"
 import "store"
@@ -95,13 +96,13 @@ Usage:
   ctxdb <command> [arguments]
 
 Commands:
-  save <title> <content> [--type TYPE] [--project NAME] [--scope SCOPE] [--topic KEY]
-  search <query> [--type TYPE] [--project NAME|--all] [--scope SCOPE] [--limit N] [--match all|any]
+  save <title> <content> [--type TYPE] [--project NAME] [--scope SCOPE] [--topic KEY] [--org ORG]
+  search <query> [--type TYPE] [--project NAME|--all] [--scope SCOPE] [--org ORG] [--limit N] [--match all|any]
   get <id> [--json]
   context [project] [--project NAME|--all] [--scope SCOPE]
   timeline <id> [--before N] [--after N]
   stats [--project NAME|--all]
-  projects list
+  projects list [--org ORG]
   delete <id> [--hard]
   delete session <id>
   delete prompt <id>
@@ -114,7 +115,7 @@ Commands:
   export [file.json] [--project NAME|--all]
   import <file.json>
   conflicts list|show|stats|scan [options] [--semantic --runner claude|opencode]
-  obsidian-export --vault DIR [--project NAME|--all] [--limit N] [--since DATE] [--watch] [--interval 10m]
+  obsidian-export --vault DIR [--project NAME|--all] [--org ORG] [--limit N] [--since DATE] [--watch] [--interval 10m]
   setup [agent] [--install-skill] [--skill-dir DIR] [--force]
   tui [--project NAME]
   serve [port] [--project NAME]
@@ -195,6 +196,7 @@ run_save :: proc(args: []string) {
 	project_flag := ""
 	scope := "project"
 	topic_key := ""
+	org := ""
 	positionals := make([dynamic]string)
 	defer delete(positionals)
 
@@ -209,6 +211,13 @@ run_save :: proc(args: []string) {
 		}
 		if !end_of_options && strings.has_prefix(arg, "-") {
 			switch arg {
+			case "--org":
+				// engram 820c7ba: a value that is missing or a flag is an error.
+				if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "-") {
+					fail("error: --org requires a value")
+				}
+				org = strings.trim_space(args[i + 1])
+				i += 2
 			case "--type", "--project", "--scope", "--topic":
 				if i + 1 >= len(args) || strings.trim_space(args[i + 1]) == "" {
 					fail(cat(arg, " requires a value"))
@@ -237,7 +246,7 @@ run_save :: proc(args: []string) {
 		i += 1
 	}
 	if len(positionals) != 2 {
-		fail("usage: ctxdb save <title> <content> [--type TYPE] [--project PROJECT] [--scope SCOPE] [--topic KEY]")
+		fail("usage: ctxdb save <title> <content> [--type TYPE] [--project PROJECT] [--scope SCOPE] [--topic KEY] [--org ORG]")
 	}
 	title = positionals[0]
 	content = positionals[1]
@@ -257,7 +266,12 @@ run_save :: proc(args: []string) {
 	if err != "" {
 		fail(err)
 	}
+	// --org wins; otherwise the nearest .engram/config.json's, however the project was resolved (engram #776).
+	if org == "" {
+		org = project.ConfigOrg(directory)
+	}
 	result, aerr := store.AddObservation(s, store.AddObservationParams{
+		org = org,
 		session_id = session_id,
 		type = typ,
 		title = title,
@@ -306,6 +320,12 @@ run_search :: proc(args: []string) {
 				opts.limit = parse_int(args[i + 1], 10)
 				i += 1
 			}
+		case "--org":
+			if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "-") {
+				fail("error: --org requires a value")
+			}
+			opts.org = strings.trim_space(args[i + 1])
+			i += 1
 		case "--all":
 			all_projects = true
 		case:
@@ -342,10 +362,14 @@ run_search :: proc(args: []string) {
 		if r.project != "" {
 			project_suffix = cat(" | project: ", r.project)
 		}
-		fmt.printf("[%d] #%d (%s) — %s\n    %s\n    %s%s | scope: %s\n\n",
+		org_suffix := ""
+		if r.org != "" {
+			org_suffix = cat(" | org: ", r.org)
+		}
+		fmt.printf("[%d] #%d (%s) — %s\n    %s\n    %s%s | scope: %s%s\n\n",
 			index + 1, r.id, r.type, r.title,
 			preview_content(r.content, 300),
-			r.created_at, project_suffix, r.scope,
+			r.created_at, project_suffix, r.scope, org_suffix,
 		)
 	}
 }
@@ -598,12 +622,22 @@ run_projects :: proc(args: []string) {
 	if len(args) > 0 && args[0] != "list" {
 		fail("usage: ctxdb projects list|merge|prune")
 	}
+	org := ""
+	for i := 1; i < len(args); i += 1 {
+		if args[i] == "--org" {
+			if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "-") {
+				fail("error: --org requires a value")
+			}
+			org = strings.trim_space(args[i + 1])
+			i += 1
+		}
+	}
 	s, ok := open_store()
 	if !ok {
 		return
 	}
 	defer store.Close(s)
-	projects, err := store.ListProjectsWithStats(s)
+	projects, err := store.ListProjectsWithStats(s, org)
 	if err != "" {
 		fail(err)
 	}
@@ -611,6 +645,11 @@ run_projects :: proc(args: []string) {
 	if len(projects) == 0 {
 		fmt.println("No projects yet.")
 		return
+	}
+	if org != "" {
+		fmt.printf("Projects (%d) — org: %s\n", len(projects), org)
+	} else {
+		fmt.printf("Projects (%d):\n", len(projects))
 	}
 	for p in projects {
 		fmt.printf("%-30s observations=%d sessions=%d prompts=%d\n", p.name, p.observation_count, p.session_count, p.prompt_count)
@@ -973,8 +1012,15 @@ run_obsidian_export :: proc(args: []string) {
 	graph_mode := "preserve"
 	watch := false
 	interval_text := ""
+	org := ""
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
+		case "--org":
+			if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "-") {
+				fail("error: --org requires a value")
+			}
+			org = strings.trim_space(args[i + 1])
+			i += 1
 		case "--vault":
 			if i + 1 < len(args) { vault = args[i + 1]; i += 1 }
 		case "--project":
@@ -1027,12 +1073,13 @@ run_obsidian_export :: proc(args: []string) {
 			force = force,
 			graph_mode = graph_mode,
 			interval = interval,
+			org = org,
 		})
 		if werr != "" { fail(werr) }
 		fmt.eprintfln("[ctxdb] obsidian watch stopped after %d cycle(s)", cycles)
 		return
 	}
-	result, err := obsidian.Export(s, vault, project_flag, limit, since, force, graph_mode)
+	result, err := obsidian.Export(s, vault, project_flag, limit, since, force, graph_mode, org)
 	if err != "" { fail(err) }
 	print_json(result)
 }
