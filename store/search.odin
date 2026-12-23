@@ -330,9 +330,41 @@ collect_search :: proc(stmt: ^sqlite.STMT) -> ([]SearchResult, string) {
 	return exact_slice(out), ""
 }
 
-// String helpers used by MCP compact rendering.
-truncate_for_search :: proc(s: string) -> string {
-	return util.TruncateRunes(s, 300)
+// SearchPreviews is the short form of search results, with the state of each and the relations that change how it
+// should be read: what a caller needs to choose which to get in full.
+SearchPreviews :: proc(s: ^STORE, results: []SearchResult) -> ([]SearchPreviewResult, string) {
+	ids := make([]string, len(results), context.temp_allocator)
+	for r, i in results {
+		ids[i] = r.sync_id
+	}
+	relations, err := AnnotateObservations(s, ids)
+	if err != "" {
+		return nil, err
+	}
+	now := Now()
+	out := make([]SearchPreviewResult, len(results))
+	for r, i in results {
+		preview := util.TruncateRunes(r.content, 300)
+		out[i] = {
+			id = r.id,
+			sync_id = r.sync_id,
+			type = r.type,
+			title = r.title,
+			preview = preview,
+			truncated = preview != r.content,
+			project = r.project,
+			topic_key = r.topic_key,
+			scope = r.scope,
+			org = r.org,
+			state = observation_state(AsObservation(r), now),
+			review_after = r.review_after,
+			pinned = r.pinned,
+			created_at = r.created_at,
+			rank = r.rank,
+			relations = relations[r.sync_id],
+		}
+	}
+	return out, ""
 }
 
 AsObservation :: proc(r: SearchResult) -> Observation {

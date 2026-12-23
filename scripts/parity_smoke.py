@@ -449,6 +449,211 @@ def projects_curation(box: Box):
     assert box.rows("select count(*) from sessions where project = 'empty'") == [(0,)]
 
 
+# ─── Saving, searching, context ─────────────────────────────────────────────
+
+@test
+def save_report(box: Box):
+    first = box.json("save", "Cache eviction policy", "LRU by default", "--type", "decision", "--project", "p", "--json")
+    assert first["id"] == 1 and first["sync_id"].startswith("obs-") and first["state"] == "active" and first["review_after"], first
+    assert first["truncation"] == {"truncated": False, "original_bytes": 14, "limit_bytes": 50000}, first
+    assert not first["judgment_required"] and "candidates" not in first, first
+    # A command lists what a save may contradict; MCP records each as a pending relation.
+    second = box.json("save", "Eviction policy of the cache", "LFU instead", "--type", "decision", "--project", "p", "--json")
+    assert [c["id"] for c in second["candidates"]] == [1] and not second["judgment_required"], second
+    assert box.rows("select count(*) from memory_relations") == [(0,)]
+    answer = json.loads(box.text("mem_save", {"title": "Cache policy: eviction", "content": "FIFO", "type": "decision", "project": "p"}))
+    assert answer["id"] == 3 and answer["judgment_required"] and "CONFLICT REVIEW PENDING" in answer["result"], answer
+    ids = {c["id"]: c["judgment_id"] for c in answer["candidates"]}
+    assert set(ids) == {1, 2} and all(j.startswith("rel-") for j in ids.values()), answer
+    assert box.rows("select count(*) from memory_relations where judgment_status = 'pending'") == [(2,)]
+    # One shared word is not a subject, and another project's memory is not a candidate.
+    assert "candidates" not in box.json("save", "Cache warming", "at start", "--project", "p", "--json")
+    assert "candidates" not in box.json("save", "Cache eviction policy", "elsewhere", "--project", "q", "--json")
+    # The verdict shows in the next search, from both ends.
+    box.text("mem_judge", {"judgment_id": ids[1], "relation": "supersedes"})
+    out = box.run("search", "eviction policy", "--project", "p")
+    assert "supersedes: #1 (Cache eviction policy)" in out and "superseded_by: #3 (Cache policy: eviction)" in out, out
+    assert "conflict: contested by #2 (pending)" in out and "conflict: contested by #3 (pending)" in out, out
+    # What is over the limit is cut on a whole character, and said.
+    done = box.raw("save", "Long", "ñ" * 15000 + "x", "--project", "p")
+    assert "WARNING" not in done.stderr, done.stderr
+    big = json.loads(box.text("mem_save", {"title": "Long two", "content": "x" + "ñ" * 30000, "project": "p"}))
+    assert big["truncation"] == {"truncated": True, "original_bytes": 60001, "limit_bytes": 50000} and "truncated from 60001" in big["result"], big
+    content = box.rows("select content from observations where title = 'Long two'")[0][0]
+    assert content == "x" + "ñ" * 24999 + "... [truncated]", (len(content), content[-20:])
+
+
+@test
+def replay_fingerprint(box: Box):
+    # A replay is the same request, whoever owns the session by then.
+    box.run("session", "start", "s1", "--project", "p")
+    save = {"title": "T", "content": "C", "session_id": "s1", "operation_id": "op-1", "project": "p"}
+    first = json.loads(box.text("mem_save", save))
+    again = json.loads(box.text("mem_save", save))
+    assert again["replayed"] and again["id"] == first["id"], again
+    h = hashlib.sha256()
+    for field in ("s1", "manual", "T", "C", "", "p", "project", ""):
+        h.update(len(field.encode()).to_bytes(8, "big") + field.encode())
+    assert box.rows("select fingerprint from observation_save_operations") == [("v1:" + h.hexdigest(),)]
+
+
+@test
+def search_forms(box: Box):
+    box.run("save", "Editor", "prefers dark mode", "--project", "p", "--scope", "personal")
+    box.run("save", "Theme", "dark mode of the site " + "y" * 400, "--project", "q", "--type", "decision")
+    with box.db() as conn:
+        conn.execute("update observations set review_after = '2020-01-01 00:00:00' where title = 'Theme'")
+    # A personal memory is found from any project; naming one narrows it again.
+    where = box.cwd / "q"
+    where.mkdir()
+    assert "Editor" in box.run("search", "dark mode", "--scope", "personal", cwd=where)
+    assert "Editor" not in box.run("search", "dark mode", cwd=where)
+    assert "Editor" not in box.run("search", "dark mode", "--scope", "personal", "--project", "q", cwd=where)
+    assert box.run("search", "dark mode", "--compact", cwd=where).strip() == "#2 (decision) Theme [needs review]"
+    assert "| needs review" in box.run("search", "dark mode", cwd=where)
+    full, = box.json("search", "dark mode", "--json", cwd=where)
+    assert full["state"] == "needs_review" and full["truncated"] and len(full["content"]) > 400 > len(full["preview"]), full
+    short, = box.json("search", "dark mode", "--json", "--compact", cwd=where)
+    assert "content" not in short and short["pinned"] is False, short
+    results = json.loads(box.text("mem_search", {"query": "dark mode", "scope": "personal", "response_format": "compact"}, cwd=where))
+    assert [r["title"] for r in results] == ["Editor"], results
+    assert box.mcp(("mem_search", {"query": "x", "response_format": "long"}))[0]["isError"]
+
+
+@test
+def context_limits(box: Box):
+    import datetime
+    for i in range(30):
+        box_title = f"Note {i:02}"
+        if i == 0:
+            box.run("save", box_title, "ñandú " * 80, "--project", "p", "--type", "decision")
+    with box.db() as conn:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        old = now.year - 2
+        conn.executemany("insert into observations(sync_id, session_id, type, title, content, project, created_at, pinned) values (?, 'manual-save-p', ?, ?, ?, 'p', ?, ?)",
+                         [(f"obs-{i}", "bugfix" if i % 2 else "decision", f"Note {i:02}", "ñandú " * 80, now.strftime("%Y-%m-%d %H:%M:%S"), i >= 25) for i in range(1, 30)]
+                         + [(f"obs-old-{i}", "decision", f"Old {i}", "x", f"{old}-03-0{i + 1}T10:00:00Z", 0) for i in range(4)])
+    out = box.run("context", "p")
+    assert out.count("- [") == 25 and "ñandú" in out and "[truncated]" not in out, out[:400]
+    assert box.run("context", "p", "--pinned", "2", "--observations", "3").count("- [") == 5
+    assert "### Recent Sessions" not in box.run("context", "p", "--sessions", "0")
+    compact = box.run("context", "p", "--compact")
+    assert "ñandú" not in compact and "- [bugfix] **Note 11**\n" in compact, compact[:400]
+    cut = box.run("context", "p", "--max-bytes", "1000")
+    assert len(cut.encode()) <= 1000 and cut.endswith("[truncated]\n"), cut[-60:]
+    history = box.run("context", "p", "--older-history")
+    assert "### Older History" in history and f"- {old}: 4 observations" in history, history[-700:]
+    this_week = [line for line in history.splitlines() if line.startswith("- ") and " observations" in line and "–" in line]
+    assert len(this_week) == 1 and this_week[0].endswith(": 5 observations") and history.count("Sample #") == 3, history[-700:]
+    # Over MCP the whole answer has a budget, statistics included.
+    text = box.text("mem_context", {"project": "p", "max_bytes": 2000})
+    assert len(text.encode()) <= 2000 and "Memory stats:" in text and "[truncated]" in text, text[-300:]
+    assert len(box.text("mem_context", {"project": "p"}).encode()) <= 16384
+
+
+@test
+def versions(box: Box):
+    for i in range(1, 54):
+        if i == 1:
+            box.run("save", "Plan 1", "text 1", "--project", "p", "--topic", "plan")
+    box.mcp(*[("mem_save", {"title": f"Plan {i}", "content": f"text {i}", "project": "p", "topic_key": "plan"}) for i in range(2, 54)])
+    out = box.run("get", "1", "--history")
+    assert "52 earlier version(s)" in out and "v52, until" in out and "\nv3, until" in out and "\nv2, until" not in out, out[-300:]
+    assert "--cursor 3" in out, out[-200:]
+    older = box.json("get", "1", "--history", "--cursor", "3", "--json")
+    assert [v["title"] for v in older["versions"]["history"]] == ["Plan 1", "Plan 2"] and older["observation"]["title"] == "Plan 53", older
+    answer = json.loads(box.text("mem_get_observation", {"id": 1, "include_history": True}))
+    assert answer["version_count"] == 52 and answer["history_cursor"] == 3 and answer["history_truncated"] and answer["state"] == "active", answer.keys()
+    assert "history" not in json.loads(box.text("mem_get_observation", {"id": 1}))
+
+
+@test
+def consolidation_fingerprint(box: Box):
+    def go_string(text: str) -> str:
+        out = json.dumps(text, ensure_ascii=False)
+        for c in "<>&\u2028\u2029":
+            out = out.replace(c, f"\\u{ord(c):04x}")
+        return out
+    box.run("save", 'First <a> & "b"', "tab\there \\ back\nñ \u2028 \x01", "--project", "p", "--type", "decision", "--topic", "one")
+    box.run("save", "Second", "plain", "--project", "p", "--org", "acme")
+    ask = {"ids_to_delete": [2, 1], "new_title": "Both", "new_content": "merged > split", "expected_project": "p"}
+    preview = json.loads(box.text("mem_consolidate", ask))["plan"]
+    with box.db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("select * from observations order by id").fetchall()
+    sources = []
+    for r in rows:
+        fields = []
+        for name in ("id", "sync_id", "session_id", "type", "title", "content", "tool_name", "project", "scope", "org", "topic_key",
+                     "revision_count", "duplicate_count", "last_seen_at", "review_after", "superseded_by_sync_id", "created_at", "updated_at"):
+            if r[name] is not None:
+                fields.append(f'"{name}":' + (str(r[name]) if isinstance(r[name], int) else go_string(r[name])))
+        sources.append("{" + ",".join(fields) + ',"pinned":false}')
+    s = preview["survivor"]
+    survivor = ",".join(f'"{go}":{go_string(s[key])}' for go, key in (("SessionID", "session_id"), ("Title", "title"), ("Content", "content"),
+                        ("Type", "type"), ("Scope", "scope"), ("Project", "project"), ("TopicKey", "topic_key")))
+    payload = '{"Version":"consolidate:v2","Sources":[' + ",".join(sources) + '],"Survivor":{' + survivor + "}}"
+    assert preview["fingerprint"] == hashlib.sha256(payload.encode()).hexdigest(), payload
+    # Any change of a source since the preview refuses the confirmation, its type or its review date included.
+    for change in ("type = 'bugfix'", "review_after = '2030-01-01'", "pinned = 1", "duplicate_count = 9"):
+        fresh = json.loads(box.text("mem_consolidate", ask))["plan"]["fingerprint"]
+        with box.db() as conn:
+            conn.execute(f"update observations set {change} where id = 2")
+        refused = box.mcp(("mem_consolidate", ask | {"confirm": True, "fingerprint": fresh}))[0]
+        assert refused["isError"] and "fingerprint_mismatch" in refused["content"][0]["text"], (change, refused)
+    fresh = json.loads(box.text("mem_consolidate", ask))["plan"]["fingerprint"]
+    done = json.loads(box.text("mem_consolidate", ask | {"confirm": True, "fingerprint": fresh}))
+    assert done["status"] == "consolidated", done
+    # A source that says it was made of another one of the batch is refused.
+    with box.db() as conn:
+        listed, = conn.execute("select sync_id from observations where id = 3").fetchone()
+    box.run("save", "Tampered", f"## consolidated_from\n- {listed}\n", "--project", "p")
+    refused = box.mcp(("mem_consolidate", ask | {"ids_to_delete": [3, 4]}))[0]
+    assert "provenance cycle" in refused["content"][0]["text"], refused
+
+
+@test
+def passive_capture(box: Box):
+    work = box.cwd / "app"
+    (work / ".engram").mkdir(parents=True)
+    (work / ".engram" / "config.json").write_text('{"project_name": "app", "org": "acme"}')
+    box.run("session", "start", "s1", cwd=work)
+    text = ("# Key Learnings\n- a heading of one hash is not a section of them\n"
+            "## Aprendizajes Clave:\n1. **La** caché `lru` pierde * entradas cuando el tamaño cambia así ñoñamente\n2) too short\n"
+            "- a bullet does not count next to numbered items here\n### Next\n1. outside of the section, so it is not taken\n"
+            "## Learnings\n\nnothing listed here\n")
+    result = json.loads(box.text("mem_capture_passive", {"session_id": "s1", "content": text, "source": "session-end"}, cwd=work))
+    assert result == {"extracted": 1, "saved": 1, "duplicates": 0}, result
+    learned = "La caché lru pierde * entradas cuando el tamaño cambia así ñoñamente"
+    title = learned.encode()[:60].decode("utf-8", "ignore") + "..."
+    assert box.rows("select type, title, content, tool_name, org from observations") == [("passive", title, learned, "session-end", "acme")]
+    assert json.loads(box.text("mem_capture_passive", {"session_id": "s1", "content": text}, cwd=work))["duplicates"] == 1
+
+
+@test
+def times_and_prompts(box: Box):
+    import re
+    box.run("save", "One", "a", "--project", "p", "--topic", "t")
+    box.run("save", "One", "b", "--project", "p", "--topic", "t")
+    updated, = box.rows("select updated_at from observations")[0]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{9}", updated), updated
+    with box.db() as conn:
+        conn.execute("update observations set updated_at = '2026-01-02 03:04:05.123456789', created_at = '2026-01-02T03:04:05.5Z'")
+    out = box.run("get", "1", env={"ENGRAM_TIMEZONE": "UTC"})
+    assert "created: 2026-01-02 03:04:05 | updated: 2026-01-02 03:04:05 |" in out, out
+    box.mcp(("mem_save_prompt", {"content": "p" * 60000, "project": "p"}))
+    stored, = box.rows("select content from user_prompts")[0]
+    assert len(stored) == 50000 + len("... [truncated]") and stored.endswith("... [truncated]"), len(stored)
+
+
+@test
+def mcp_errors(box: Box):
+    out = box.run("mcp", stdin='{"jsonrpc":"2.0","id":7,"method":"nope"}\nnot json\n')
+    unknown, broken = (json.loads(line) for line in out.splitlines())
+    assert unknown["id"] == 7 and unknown["error"]["code"] == -32601 and "nope" in unknown["error"]["message"], unknown
+    assert broken["id"] is None and broken["error"]["code"] == -32700, broken
+
+
 def main() -> int:
     global BINARY
     parser = argparse.ArgumentParser()

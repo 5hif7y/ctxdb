@@ -227,12 +227,17 @@ tool_list :: proc() -> [dynamic]Tool {
 			"match_mode" = str_prop("all (default) or any"),
 			"org" = str_prop("Filter by org — a free-text grouping axis orthogonal to scope. Omit to apply no org filter."),
 			"limit" = int_prop("Max results (default 10)"),
+			"response_format" = str_prop("compact: the only form, previews with their state and relations"),
 		}, []string{"query"}),
 	})
 	append(&tools, Tool{
 		name = "mem_get_observation",
 		description = "Get the full untruncated observation by numeric ID.",
-		inputSchema = schema(map[string]Property{"id" = int_prop("Observation ID")}, []string{"id"}),
+		inputSchema = schema(map[string]Property{
+			"id" = int_prop("Observation ID"),
+			"include_history" = bool_prop("Add its earlier versions, oldest first, 50 at a time"),
+			"history_cursor" = int_prop("The history_cursor of the previous page, for the versions before it"),
+		}, []string{"id"}),
 	})
 	append(&tools, Tool{
 		name = "mem_context",
@@ -240,7 +245,10 @@ tool_list :: proc() -> [dynamic]Tool {
 		inputSchema = schema(map[string]Property{
 			"project" = str_prop("Project name"),
 			"all_projects" = bool_prop("Cross-project context"),
-			"scope" = str_prop("Optional scope filter"),
+			"scope" = str_prop("Optional scope filter: project, personal (in every project unless one is named) or global"),
+			"max_bytes" = int_prop("Total context budget in bytes. Default 16384; values above 65536 are clamped to 65536."),
+			"compact" = bool_prop("Drop the inline content preview from observation bullets to save tokens."),
+			"older_history" = bool_prop("Include a bounded Older History overview with counts and sampled titles outside the recent window."),
 		}),
 	})
 	append(&tools, Tool{
@@ -576,11 +584,25 @@ handle_tool_call :: proc(s: ^store.STORE, default_project: string, id: json.Valu
 			write_tool_error(id, err)
 			return
 		}
-		now := store.Now(s.db)
+		state := store.observation_state(obs, store.Now())
+		if !arg_bool(args, "include_history", false) {
+			text, _ := json_text(struct {
+				using observation: store.Observation,
+				state:             string `json:"state"`,
+			}{observation = obs, state = state})
+			write_tool_result(id, text)
+			return
+		}
+		page, perr := store.GetObservationVersions(s, obs_id, max(arg_int(args, "history_cursor", 0), 0))
+		if perr != "" {
+			write_tool_error(id, perr)
+			return
+		}
 		text, _ := json_text(struct {
 			using observation: store.Observation,
-			state:             store.Observation_State,
-		}{observation = obs, state = store_observation_state(obs, now)})
+			state:             string `json:"state"`,
+			using _:           store.Version_Page,
+		}{obs, state, page})
 		write_tool_result(id, text)
 	case "mem_context":
 		write_context(s, default_project, id, args)
@@ -671,13 +693,6 @@ handle_tool_call :: proc(s: ^store.STORE, default_project: string, id: json.Valu
 	}
 }
 
-store_observation_state :: proc(obs: store.Observation, now: string) -> store.Observation_State {
-	if obs.review_after == "" || now == "" {
-		return .active
-	}
-	return .needs_review if obs.review_after <= now else .active
-}
-
 resolve_project_arg :: proc(s: ^store.STORE, default_project: string, args: json.Object) -> (string, string) {
 	explicit := arg_string(args, "project")
 	if explicit == "" {
@@ -754,16 +769,34 @@ handle_save :: proc(s: ^store.STORE, default_project: string, id: json.Value, ar
 			}
 		}
 	}
-	prefix := "Memory saved"
-	if result.replayed {
-		prefix = "Memory save replayed"
+	message := fmt.tprintf("%s: #%d %q (%s)", "Memory save replayed" if result.replayed else "Memory saved", result.id, title, typ)
+	report, derr := store.DescribeSave(s, result, true)
+	if derr != "" {
+		// The save is done; only the look for conflicts is not.
+		fmt.eprintfln("ctxdb: conflict detection error (non-fatal): %s", derr)
+		message = cat(message, "\nCONFLICT DETECTION INCOMPLETE — the observation is saved.")
 	}
-	write_tool_result(id, fmt.tprintf("%s: #%d %q (%s)", prefix, result.id, title, typ))
+	if result.truncated {
+		message = fmt.tprintf("%s\nWARNING: content was truncated from %d to %d bytes. Consider splitting into smaller observations.", message, result.original_bytes, s.cfg.max_observation_length)
+	}
+	if len(report.candidates) > 0 {
+		message = fmt.tprintf("%s\nCONFLICT REVIEW PENDING — %d candidate(s); use mem_judge with each judgment_id to record verdicts.", message, len(report.candidates))
+	}
+	text, _ := json_text(struct {
+		result:  string `json:"result"`,
+		using _: store.Save_Report,
+	}{message, report})
+	write_tool_result(id, text)
 }
 
 handle_search :: proc(s: ^store.STORE, default_project: string, id: json.Value, args: json.Object) {
 	query := arg_string(args, "query")
-	all_projects := arg_bool(args, "all_projects", false)
+	// Results are previews already; the argument is engram's.
+	if format := arg_string(args, "response_format"); format != "" && format != "compact" {
+		write_tool_error(id, fmt.tprintf("invalid response_format %q: must be \"compact\"", format))
+		return
+	}
+	all_projects := arg_bool(args, "all_projects", false) || personal_everywhere(args)
 	project_name := ""
 	err := ""
 	if !all_projects {
@@ -788,33 +821,23 @@ handle_search :: proc(s: ^store.STORE, default_project: string, id: json.Value, 
 	}
 	defer delete(results)
 
-	compact := make([dynamic]store.SearchPreviewResult, 0, len(results))
-	defer delete(compact)
-	for r in results {
-		cp: store.SearchPreviewResult
-		cp.id = r.id
-		cp.sync_id = r.sync_id
-		cp.type = r.type
-		cp.title = r.title
-		cp.preview = util.TruncateRunes(r.content, 300)
-		cp.truncated = len(r.content) > len(cp.preview)
-		cp.project = r.project
-		cp.topic_key = r.topic_key
-		cp.scope = r.scope
-		cp.org = r.org
-		cp.review_after = r.review_after
-		cp.pinned = r.pinned
-		cp.created_at = r.created_at
-		cp.rank = r.rank
-		append(&compact, cp)
+	previews, perr := store.SearchPreviews(s, results)
+	if perr != "" {
+		write_tool_error(id, perr)
+		return
 	}
-	text, _ := json_text(compact[:])
+	text, _ := json_text(previews)
 	write_tool_result(id, text)
+}
+
+// scope=personal is about the person: without a project it is asked of all of them (engram REQ-391).
+personal_everywhere :: proc(args: json.Object) -> bool {
+	return arg_string(args, "scope") == "personal" && strings.trim_space(arg_string(args, "project")) == ""
 }
 
 write_context :: proc(s: ^store.STORE, default_project: string, id: json.Value, args: json.Object) {
 	project_name := ""
-	if !arg_bool(args, "all_projects", false) {
+	if !arg_bool(args, "all_projects", false) && !personal_everywhere(args) {
 		err := ""
 		project_name, err = resolve_project_arg(s, default_project, args)
 		if err != "" {
@@ -822,16 +845,29 @@ write_context :: proc(s: ^store.STORE, default_project: string, id: json.Value, 
 			return
 		}
 	}
-	rendered, err := store.FormatContext(s, project_name, arg_string(args, "scope"), store.context_options_default())
+	max_bytes := arg_int(args, "max_bytes", 0)
+	max_bytes = min(max_bytes, store.CONTEXT_MAX_BYTES) if max_bytes > 0 else store.CONTEXT_DEFAULT_BYTES
+	stats, serr := store.GetStatsScope(s, project_name)
+	if serr != "" {
+		write_tool_error(id, serr)
+		return
+	}
+	names := stats.projects[:min(len(stats.projects), 8)]
+	more := fmt.tprintf(", +%d more", len(stats.projects) - len(names)) if len(stats.projects) > len(names) else ""
+	suffix := fmt.tprintf("\n---\nMemory stats: %d sessions, %d observations across projects: %s%s", stats.total_sessions, stats.total_observations,
+		strings.join(names, ", ") if len(names) > 0 else "none", more)
+	rendered, err := store.FormatContext(s, project_name, arg_string(args, "scope"), store.ContextOptions{
+		pinned = store.CONTEXT_MAX_PINNED,
+		compact = arg_bool(args, "compact", false),
+		older_history = arg_bool(args, "older_history", false),
+		max_bytes = max(max_bytes - len(suffix), 1),
+	})
 	if err != "" {
 		write_tool_error(id, err)
 		return
 	}
-	if rendered == "" {
-		write_tool_result(id, "No previous session memories found.")
-		return
-	}
-	write_tool_result(id, rendered)
+	text := cat(rendered, suffix) if rendered != "" else "No previous session memories found."
+	write_tool_result(id, store.LimitContextBytes(text, max_bytes))
 }
 
 handle_session_start :: proc(s: ^store.STORE, default_project: string, id: json.Value, args: json.Object) {
@@ -1535,8 +1571,8 @@ write_error :: proc(id: json.Value, code: int, message: string) {
 		id_text = "null"
 	}
 	escaped, _ := json.marshal(message)
-	error_text := fmt.tprintf(`"error":{"code":%d,"message":%s}`, code, string(escaped))
-	line := cat(`{"jsonrpc":"2.0","id":`, id_text, `,`, error_text, `}`)
+	// Joined, not formatted: fmt reads "{" as the start of a verb.
+	line := cat(`{"jsonrpc":"2.0","id":`, id_text, `,"error":{"code":`, fmt.tprintf("%d", code), `,"message":`, string(escaped), `}}`)
 	fmt.println(line)
 }
 

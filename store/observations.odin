@@ -67,7 +67,7 @@ AddObservation :: proc(s: ^STORE, p: AddObservationParams) -> (AddObservationRes
 	p.org = strings.trim_space(p.org)
 	title := util.StripPrivateTags(p.title)
 	content_stripped := util.StripPrivateTags(p.content)
-	content, _ := util.TruncateContent(content_stripped, s.cfg.max_observation_length)
+	content, truncated := util.TruncateContent(content_stripped, s.cfg.max_observation_length)
 	if strings.trim_space(title) == "" {
 		return {}, ERR_TITLE_REQUIRED
 	}
@@ -79,18 +79,19 @@ AddObservation :: proc(s: ^STORE, p: AddObservationParams) -> (AddObservationRes
 	topic_key := util.NormalizeTopicKey(p.topic_key)
 	norm_hash := util.HashNormalized(content)
 
-	project_name, perr := resolve_write_project(s, p.session_id, p.project)
+	// Over the project as it was asked for: a replay does not depend on who owns the session by then.
+	requested, _ := util.NormalizeProject(p.project)
+	fingerprint := util.ObservationFingerprint(
+		p.session_id, p.type, title, content, p.tool_name,
+		requested, scope, topic_key,
+	)
+	project_name, perr := resolve_write_project(s, p.session_id, requested)
 	if perr != "" {
 		return {}, perr
 	}
 	project_name, _ = util.NormalizeProject(project_name)
 
-	fingerprint := util.ObservationFingerprint(
-		p.session_id, p.type, title, content, p.tool_name,
-		project_name, scope, topic_key,
-	)
-
-	result: AddObservationResult
+	result := AddObservationResult{original_bytes = len(content_stripped), truncated = truncated}
 	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
 		return {}, err
 	}
@@ -181,7 +182,7 @@ add_observation_tx :: proc(
 				SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?,
 				    org = ?, topic_key = ?, normalized_hash = ?,
 				    revision_count = revision_count + 1,
-				    last_seen_at = datetime('now'), updated_at = datetime('now')
+				    last_seen_at = datetime('now'), updated_at = ?
 				WHERE id = ?`)
 			if uerr != "" {
 				return uerr
@@ -195,7 +196,8 @@ add_observation_tx :: proc(
 			_ = bind_nullable(&upd, 6, p.org)
 			_ = sqlite.bind_text(&upd, 7, topic_key)
 			_ = sqlite.bind_text(&upd, 8, norm_hash)
-			_ = sqlite.bind_int(&upd, 9, existing_id)
+			_ = sqlite.bind_text(&upd, 9, Now())
+			_ = sqlite.bind_int(&upd, 10, existing_id)
 			if _, step_err := sqlite.step(&upd); step_err != "" {
 				return step_err
 			}
@@ -238,13 +240,14 @@ add_observation_tx :: proc(
 		upd, uerr := sqlite.prepare(db, `
 			UPDATE observations
 			SET duplicate_count = duplicate_count + 1,
-			    last_seen_at = datetime('now'), updated_at = datetime('now')
+			    last_seen_at = datetime('now'), updated_at = ?
 			WHERE id = ?`)
 		if uerr != "" {
 			return uerr
 		}
 		defer sqlite.finalize(&upd)
-		_ = sqlite.bind_int(&upd, 1, existing_id)
+		_ = sqlite.bind_text(&upd, 1, Now())
+		_ = sqlite.bind_int(&upd, 2, existing_id)
 		if _, step_err := sqlite.step(&upd); step_err != "" {
 			return step_err
 		}
@@ -257,7 +260,7 @@ add_observation_tx :: proc(
 		INSERT INTO observations
 		(sync_id, session_id, type, title, content, tool_name, project, scope, topic_key,
 		 normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at, org)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), datetime('now'), ?)`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), ?, ?)`)
 	if ierr != "" {
 		return ierr
 	}
@@ -272,7 +275,8 @@ add_observation_tx :: proc(
 	_ = sqlite.bind_text(&ins, 8, scope)
 	_ = bind_nullable(&ins, 9, topic_key)
 	_ = sqlite.bind_text(&ins, 10, norm_hash)
-	_ = bind_nullable(&ins, 11, p.org)
+	_ = sqlite.bind_text(&ins, 11, Now())
+	_ = bind_nullable(&ins, 12, p.org)
 	if _, step_err := sqlite.step(&ins); step_err != "" {
 		return step_err
 	}
@@ -563,7 +567,7 @@ delete_observation :: proc(s: ^STORE, id: i64, hard: bool, expected: Maybe(strin
 			return cerr
 		}
 	}
-	sql := "UPDATE observations SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND deleted_at IS NULL"
+	sql := "UPDATE observations SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL"
 	if hard {
 		sql = "DELETE FROM observations WHERE id = ?"
 	}
@@ -573,6 +577,9 @@ delete_observation :: proc(s: ^STORE, id: i64, hard: bool, expected: Maybe(strin
 		return err
 	}
 	_ = sqlite.bind_int(&stmt, 1, id)
+	if !hard {
+		_ = sqlite.bind_text(&stmt, 2, Now())
+	}
 	_, serr := sqlite.step(&stmt)
 	sqlite.finalize(&stmt)
 	if serr != "" {
@@ -679,7 +686,7 @@ update_observation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams, expec
 	stmt, perr := sqlite.prepare(s.db, `
 		UPDATE observations
 		SET type = ?, title = ?, content = ?, project = ?, scope = ?, topic_key = ?,
-		    normalized_hash = ?, updated_at = datetime('now')
+		    normalized_hash = ?, updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL`)
 	if perr != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
@@ -692,7 +699,8 @@ update_observation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams, expec
 	_ = sqlite.bind_text(&stmt, 5, scope)
 	_ = bind_nullable(&stmt, 6, topic_key)
 	_ = sqlite.bind_text(&stmt, 7, util.HashNormalized(content))
-	_ = sqlite.bind_int(&stmt, 8, id)
+	_ = sqlite.bind_text(&stmt, 8, Now())
+	_ = sqlite.bind_int(&stmt, 9, id)
 	_, serr := sqlite.step(&stmt)
 	sqlite.finalize(&stmt)
 	if serr != "" {
@@ -750,23 +758,24 @@ MarkReviewed :: proc(s: ^STORE, id: i64) -> string {
 	if err != "" {
 		return err
 	}
-	months := review_after_months(obs.type)
-	stmt, perr := sqlite.prepare(s.db, `
-		UPDATE observations
-		SET review_after = CASE WHEN ? > 0 THEN datetime('now', ?) ELSE NULL END,
-		    updated_at = datetime('now')
-		WHERE id = ? AND deleted_at IS NULL`)
-	if perr != "" {
-		return perr
-	}
-	defer sqlite.finalize(&stmt)
-	_ = sqlite.bind_int(&stmt, 1, i64(months))
-	_ = bind_nullable(&stmt, 2, months > 0 ? fmt.tprintf("+%d months", months) : "")
-	_ = sqlite.bind_int(&stmt, 3, id)
-	if _, serr := sqlite.step(&stmt); serr != "" {
-		return serr
-	}
-	return ""
+	return in_tx(s, obs, proc(s: ^STORE, obs: Observation) -> string {
+		months := review_after_months(obs.type)
+		offset: any // NULL gives a NULL date: this type does not come up for review
+		text := fmt.tprintf("+%d months", months)
+		if months > 0 {
+			offset = text
+		}
+		if _, err := query(s, "UPDATE observations SET review_after = datetime('now', ?), updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+			offset, Now(), obs.id); err != "" {
+			return err
+		}
+		if months == 0 && obs.review_after != "" {
+			// A date taken away leaves no trace in the row: the event tells git sync to take it away elsewhere.
+			_, err := query(s, "INSERT INTO review_clear_events (event_key, sync_id) VALUES (?, ?)", util.NewSyncID("review-clear"), obs.sync_id)
+			return err
+		}
+		return ""
+	})
 }
 
 Timeline :: proc(s: ^STORE, observation_id: i64, before_count, after_count: int) -> (TimelineResult, string) {

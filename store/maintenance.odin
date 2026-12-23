@@ -148,8 +148,8 @@ DeleteProject :: proc(s: ^STORE, project_arg: string, hard: bool) -> (Delete_Pro
 		result.observations_deleted = exec_changes(s.db, "DELETE FROM observations WHERE project = ?", project_name)
 	} else {
 		result.observations_deleted = exec_changes(s.db, `
-			UPDATE observations SET deleted_at = datetime('now'), updated_at = datetime('now')
-			WHERE project = ? AND deleted_at IS NULL`, project_name)
+			UPDATE observations SET deleted_at = ?2, updated_at = ?2
+			WHERE project = ?1 AND deleted_at IS NULL`, project_name, Now())
 	}
 	result.prompts_deleted = exec_changes(s.db, "DELETE FROM user_prompts WHERE project = ?", project_name)
 	if hard {
@@ -329,13 +329,15 @@ exec_int :: proc(db: ^sqlite.DB, sql: string, value: i64) -> string {
 	return serr
 }
 
-exec_changes :: proc(db: ^sqlite.DB, sql, value: string) -> int {
+exec_changes :: proc(db: ^sqlite.DB, sql: string, values: ..string) -> int {
 	stmt, err := sqlite.prepare(db, sql)
 	if err != "" {
 		return 0
 	}
 	defer sqlite.finalize(&stmt)
-	_ = sqlite.bind_text(&stmt, 1, value)
+	for value, i in values {
+		_ = sqlite.bind_text(&stmt, i + 1, value)
+	}
 	_, serr := sqlite.step(&stmt)
 	if serr != "" {
 		return 0

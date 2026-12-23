@@ -606,7 +606,7 @@ ScanProject :: proc(s: ^STORE, opts: Scan_Options) -> (Scan_Result, string) {
 				}
 				continue
 			}
-			if ierr := insert_pending_relation(s, source.sync_id, candidate_sync); ierr != "" {
+			if _, ierr := insert_pending_relation(s, source.sync_id, candidate_sync); ierr != "" {
 				continue
 			}
 			result.inserted += 1
@@ -636,20 +636,21 @@ relation_pair_exists :: proc(s: ^STORE, a, b: string) -> (bool, string) {
 	return has, ""
 }
 
-insert_pending_relation :: proc(s: ^STORE, source_sync, target_sync: string) -> string {
+insert_pending_relation :: proc(s: ^STORE, source_sync, target_sync: string) -> (string, string) {
 	stmt, err := sqlite.prepare(s.db, `
 		INSERT INTO memory_relations
 			(sync_id, source_id, target_id, relation, judgment_status, created_at, updated_at)
 		VALUES (?, ?, ?, 'pending', 'pending', datetime('now'), datetime('now'))`)
 	if err != "" {
-		return err
+		return "", err
 	}
 	defer sqlite.finalize(&stmt)
-	_ = sqlite.bind_text(&stmt, 1, util.NewSyncID("rel"))
+	sync_id := util.NewSyncID("rel")
+	_ = sqlite.bind_text(&stmt, 1, sync_id)
 	_ = sqlite.bind_text(&stmt, 2, source_sync)
 	_ = sqlite.bind_text(&stmt, 3, target_sync)
 	_, serr := sqlite.step(&stmt)
-	return serr
+	return sync_id, serr
 }
 
 Candidate_Pair :: struct {

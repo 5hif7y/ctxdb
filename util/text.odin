@@ -147,11 +147,19 @@ TruncateContent :: proc(content: string, max: int = MAX_OBSERVATION_LENGTH) -> (
 	if len(content) <= max {
 		return content, false
 	}
+	return cat(CutBytes(content, max), TRUNCATION_MARKER), true
+}
+
+// CutBytes is the longest start of text within max bytes that does not split a character.
+CutBytes :: proc(text: string, max: int) -> string {
+	if len(text) <= max {
+		return text
+	}
 	end := max
-	for end > 0 && !utf8.rune_start(content[end]) {
+	for end > 0 && !utf8.rune_start(text[end]) {
 		end -= 1
 	}
-	return cat(content[:end], TRUNCATION_MARKER), true
+	return text[:end]
 }
 
 // TruncateRunes returns at most max runes, appending "..." when shortened.

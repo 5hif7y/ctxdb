@@ -308,7 +308,7 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		return handle_search(s, req, default_project)
 	case path == "/context" && req.method == "GET":
 		project_name := query_project(s, req, default_project)
-		text, err := store.FormatContext(s, project_name, query_string(req, "scope"), store.context_options_default())
+		text, err := store.FormatContext(s, project_name, query_string(req, "scope"), context_options(req))
 		if err != "" {
 			return json_error(500, err)
 		}
@@ -832,6 +832,17 @@ query_string :: proc(req: Request, key: string) -> string {
 	v, ok := req.query[key]
 	if !ok { return "" }
 	return v
+}
+
+// The bounded context of GET /context, with engram's parameters: max_bytes, compact, older_history.
+context_options :: proc(req: Request) -> store.ContextOptions {
+	max_bytes := query_int(req, "max_bytes", 0)
+	return {
+		pinned = store.CONTEXT_MAX_PINNED,
+		compact = query_string(req, "compact") == "true",
+		older_history = query_string(req, "older_history") == "true",
+		max_bytes = min(max_bytes, store.CONTEXT_MAX_BYTES) if max_bytes > 0 else store.CONTEXT_DEFAULT_BYTES,
+	}
 }
 
 query_int :: proc(req: Request, key: string, fallback: int) -> int {

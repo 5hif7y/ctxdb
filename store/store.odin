@@ -156,10 +156,6 @@ DBPath :: proc(s: ^STORE) -> string {
 	return s.path
 }
 
-now :: proc(s: ^STORE) -> string {
-	return Now(s.db)
-}
-
 // session_project resolves the project of an existing session. Writes with a
 // blank project inherit the session owner in Engram.
 session_project :: proc(s: ^STORE, session_id: string) -> (string, string) {

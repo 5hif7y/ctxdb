@@ -89,7 +89,7 @@ Export :: proc(s: ^STORE, project_arg: string) -> (Export_Data, string) {
 	project_name, _ := util.NormalizeProject(project_arg)
 	data := Export_Data{
 		version = EXPORT_VERSION,
-		exported_at = Now(s.db),
+		exported_at = Now(),
 	}
 
 	session_sql := "SELECT id, ifnull(project,''), ifnull(ownership_mode,''), directory, started_at, ifnull(ended_at,''), ifnull(summary,'') FROM sessions"

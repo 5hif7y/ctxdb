@@ -8,10 +8,10 @@ import "project"
 import "store"
 import "util"
 
-SAVE_USAGE :: "save <title> <content> [--type TYPE] [--project NAME] [--scope SCOPE] [--topic KEY] [--org ORG]"
+SAVE_USAGE :: "save <title> <content> [--type TYPE] [--project NAME] [--scope SCOPE] [--topic KEY] [--org ORG] [--json]"
 
 run_save :: proc(args: []string) {
-	a := parse_args(SAVE_USAGE, args, {"--type", "--project", "--scope", "--topic", "--org"}, {}, 2)
+	a := parse_args(SAVE_USAGE, args, {"--type", "--project", "--scope", "--topic", "--org"}, {"--json"}, 2)
 	if len(a.positionals) != 2 {
 		usage_error(a, "save takes a title and a content")
 	}
@@ -45,13 +45,31 @@ run_save :: proc(args: []string) {
 	if aerr != "" {
 		fail(aerr)
 	}
+	if has_flag(a, "--json") {
+		report, rerr := store.DescribeSave(s, result, false)
+		if rerr != "" {
+			fail(rerr)
+		}
+		print_json(report)
+		return
+	}
 	fmt.printf("Memory saved: #%d %q (%s)\n", result.id, title, typ)
+	if result.truncated {
+		fmt.eprintfln("WARNING: content was truncated from %d to %d bytes. Consider splitting into smaller observations.", result.original_bytes, s.cfg.max_observation_length)
+	}
 }
 
-SEARCH_USAGE :: "search <query> [--type TYPE] [--project NAME|--all] [--scope SCOPE] [--org ORG] [--limit N] [--match all|any] [--json]"
+SEARCH_USAGE :: "search <query> [--type TYPE] [--project NAME|--all] [--scope SCOPE] [--org ORG] [--limit N] [--match all|any] [--compact] [--json]"
+
+// A personal memory belongs to its author, not to a project: --scope personal looks in all of them unless one is
+// named (engram REQ-391).
+personal_or_project :: proc(s: ^store.STORE, a: Args, explicit: string) -> string {
+	all := has_flag(a, "--all") || (explicit == "" && strings.equal_fold(strings.trim_space(flag(a, "--scope")), "personal"))
+	return read_project(s, explicit, all)
+}
 
 run_search :: proc(args: []string) {
-	a := parse_args(SEARCH_USAGE, args, {"--type", "--project", "--scope", "--org", "--limit", "--match"}, {"--all", "--json"}, -1)
+	a := parse_args(SEARCH_USAGE, args, {"--type", "--project", "--scope", "--org", "--limit", "--match"}, {"--all", "--compact", "--json"}, -1)
 	query := strings.join(a.positionals[:], " ")
 	if strings.trim_space(query) == "" {
 		usage_error(a, "search query is required")
@@ -66,57 +84,120 @@ run_search :: proc(args: []string) {
 
 	s := open_store()
 	defer store.Close(s)
-	opts.project = flags_project(s, a)
+	opts.project = personal_or_project(s, a, flag(a, "--project"))
 	results, err := store.Search(s, query, opts)
 	if err != "" {
 		fail(err)
 	}
 	defer delete(results)
+	previews, perr := store.SearchPreviews(s, results)
+	if perr != "" {
+		fail(perr)
+	}
+	compact := has_flag(a, "--compact")
 	if has_flag(a, "--json") {
-		print_json(results)
+		if compact {
+			print_json(previews)
+			return
+		}
+		Full :: struct {
+			using _:   store.SearchPreviewResult,
+			content:   string `json:"content"`,
+		}
+		full := make([]Full, len(results))
+		for r, i in results {
+			full[i] = {previews[i], r.content}
+		}
+		print_json(full)
 		return
 	}
 	if len(results) == 0 {
 		fmt.printf("No memories found for: %q\n", query)
 		return
 	}
+	if compact {
+		for p in previews {
+			fmt.printf("#%d (%s) %s%s\n", p.id, p.type, p.title, " [needs review]" if p.state == store.STATE_NEEDS_REVIEW else "")
+		}
+		return
+	}
 	fmt.printf("Found %d memories:\n\n", len(results))
-	for r, index in results {
-		project_suffix := cat(" | project: ", r.project) if r.project != "" else ""
-		org_suffix := cat(" | org: ", r.org) if r.org != "" else ""
-		fmt.printf("[%d] #%d (%s) — %s\n    %s\n    %s%s | scope: %s%s\n\n",
-			index + 1, r.id, r.type, r.title,
-			preview_content(r.content, 300),
-			util.FormatLocal(r.created_at), project_suffix, r.scope, org_suffix,
-		)
+	for p, index in previews {
+		b := strings.builder_make()
+		defer strings.builder_destroy(&b)
+		fmt.sbprintf(&b, "[%d] #%d (%s) — %s\n    %s\n    %s", index + 1, p.id, p.type, p.title, p.preview, util.FormatLocal(p.created_at))
+		if p.project != "" {
+			fmt.sbprintf(&b, " | project: %s", p.project)
+		}
+		fmt.sbprintf(&b, " | scope: %s", p.scope)
+		if p.org != "" {
+			fmt.sbprintf(&b, " | org: %s", p.org)
+		}
+		if p.state == store.STATE_NEEDS_REVIEW {
+			strings.write_string(&b, " | needs review")
+		}
+		for relation in p.relations {
+			fmt.sbprintf(&b, "\n    %s", store.AnnotationText(relation))
+		}
+		fmt.printf("%s\n\n", strings.to_string(b))
 	}
 }
 
-GET_USAGE :: "get <id> [--json]"
+GET_USAGE :: "get <id> [--history [--cursor VERSION]] [--json]"
 
 run_get :: proc(args: []string) {
-	a := parse_args(GET_USAGE, args, {}, {"--json"}, 1)
+	a := parse_args(GET_USAGE, args, {"--cursor"}, {"--history", "--json"}, 1)
 	id := id_argument(a, 0)
+	history := has_flag(a, "--history")
+	if has_flag(a, "--cursor") && !history {
+		usage_error(a, "--cursor requires --history")
+	}
+	cursor := int_flag(a, "--cursor", 0)
 	s := open_store()
 	defer store.Close(s)
 	obs, err := store.GetObservation(s, id)
 	if err != "" {
 		fail(err)
 	}
+	page: store.Version_Page
+	if history {
+		if page, err = store.GetObservationVersions(s, id, cursor); err != "" {
+			fail(err)
+		}
+	}
 	if has_flag(a, "--json") {
-		print_json(obs)
+		if history {
+			print_json(struct {
+				observation: store.Observation  `json:"observation"`,
+				versions:    store.Version_Page `json:"versions"`,
+			}{obs, page})
+		} else {
+			print_json(obs)
+		}
 		return
 	}
 	fmt.printf("#%d [%s] %s\n", obs.id, obs.type, obs.title)
 	fmt.printf("session: %s | project: %s | scope: %s | topic: %s\n", obs.session_id, obs.project, obs.scope, obs.topic_key)
 	fmt.printf("created: %s | updated: %s | revisions: %d | duplicates: %d\n\n", util.FormatLocal(obs.created_at), util.FormatLocal(obs.updated_at), obs.revision_count, obs.duplicate_count)
 	fmt.println(obs.content)
+	if !history {
+		return
+	}
+	fmt.printf("\n─── %d earlier version(s) ───\n", page.version_count)
+	for v in page.history {
+		fmt.printf("\nv%d, until %s: %s\n%s\n", v.version, util.FormatLocal(v.created_at), v.title, v.content)
+	}
+	if page.history_truncated {
+		fmt.printf("\nOlder ones: ctxdb get %d --history --cursor %d\n", id, page.history_cursor)
+	}
 }
 
-CONTEXT_USAGE :: "context [project] [--project NAME|--all] [--scope SCOPE]"
+CONTEXT_USAGE :: "context [project] [--project NAME|--all] [--scope SCOPE] [--compact] [--older-history] [--max-bytes N] [--sessions N] [--prompts N] [--pinned N] [--observations N]"
 
 run_context :: proc(args: []string) {
-	a := parse_args(CONTEXT_USAGE, args, {"--project", "--scope"}, {"--all"}, 1)
+	a := parse_args(CONTEXT_USAGE, args,
+		{"--project", "--scope", "--max-bytes", "--sessions", "--prompts", "--pinned", "--observations"},
+		{"--all", "--compact", "--older-history"}, 1)
 	explicit := flag(a, "--project")
 	if len(a.positionals) == 1 {
 		if explicit != "" {
@@ -124,10 +205,22 @@ run_context :: proc(args: []string) {
 		}
 		explicit = a.positionals[0]
 	}
+	// How many of a section: 0 leaves it out, which the store spells -1.
+	count :: proc(a: Args, name: string) -> int {
+		return max(int_flag(a, name, 0), 1) if has_flag(a, name) && flag(a, name) != "0" else -1 if has_flag(a, name) else 0
+	}
+	opts := store.ContextOptions{
+		sessions = count(a, "--sessions"),
+		prompts = count(a, "--prompts"),
+		pinned = count(a, "--pinned"),
+		observations = count(a, "--observations"),
+		compact = has_flag(a, "--compact"),
+		older_history = has_flag(a, "--older-history"),
+		max_bytes = int_flag(a, "--max-bytes", 0),
+	}
 	s := open_store()
 	defer store.Close(s)
-	project_name := read_project(s, explicit, has_flag(a, "--all"))
-	rendered, err := store.FormatContext(s, project_name, flag(a, "--scope"), store.context_options_default())
+	rendered, err := store.FormatContext(s, personal_or_project(s, a, explicit), flag(a, "--scope"), opts)
 	if err != "" {
 		fail(err)
 	}

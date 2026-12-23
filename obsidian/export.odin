@@ -406,7 +406,7 @@ Export :: proc(
 		}
 	}
 
-	state.last_export_at = store.Now(s.db)
+	state.last_export_at = store.Now()
 	state.version = STATE_VERSION
 	if werr := write_state(cat(root, "/", STATE_FILE), state); werr != "" {
 		return result, werr

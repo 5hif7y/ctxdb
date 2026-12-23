@@ -298,7 +298,7 @@ def main() -> int:
         assert "summary_id" in tool_text(responses[1]), tool_text(responses[1])
         with sqlite3.connect(data_dir / "engram.db") as db:
             assert db.execute(
-                "select count(*) from observations where session_id='passive-sess' and type='learning'"
+                "select count(*) from observations where session_id='passive-sess' and type='passive'"
             ).fetchone()[0] == 1
             assert db.execute(
                 "select ended_at is not null from sessions where id='passive-sess'"

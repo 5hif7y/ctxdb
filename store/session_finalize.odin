@@ -90,7 +90,7 @@ FinalizeSession :: proc(s: ^STORE, p: Finalize_Session_Params) -> (Finalize_Sess
 		INSERT INTO observations
 			(sync_id, session_id, type, title, content, tool_name, project, scope,
 			 normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at)
-		VALUES (?, ?, 'session_summary', ?, ?, NULL, ?, 'project', ?, 1, 1, datetime('now'), datetime('now'))`)
+		VALUES (?, ?, 'session_summary', ?, ?, NULL, ?, 'project', ?, 1, 1, datetime('now'), ?)`)
 	if ierr != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
 		return {}, ierr
@@ -101,6 +101,7 @@ FinalizeSession :: proc(s: ^STORE, p: Finalize_Session_Params) -> (Finalize_Sess
 	_ = sqlite.bind_text(&ins, 4, summary)
 	_ = bind_nullable(&ins, 5, project_name)
 	_ = sqlite.bind_text(&ins, 6, util.HashNormalized(summary))
+	_ = sqlite.bind_text(&ins, 7, Now())
 	_, step_err := sqlite.step(&ins)
 	sqlite.finalize(&ins)
 	if step_err != "" {

@@ -47,7 +47,7 @@ CreateSession :: proc(s: ^STORE, id, project_arg, directory, mode: string) -> st
 	}
 	stmt, err := sqlite.prepare(s.db, `
 		INSERT INTO sessions (id, project, ownership_mode, directory, started_at, local_creation_project)
-		VALUES (?, ?, ?, ?, datetime('now'), ?)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 		  project = CASE WHEN ifnull(trim(sessions.project), '') = '' THEN excluded.project ELSE sessions.project END,
 		  ownership_mode = CASE WHEN ifnull(trim(sessions.ownership_mode), '') = '' THEN excluded.ownership_mode ELSE sessions.ownership_mode END,
@@ -60,7 +60,8 @@ CreateSession :: proc(s: ^STORE, id, project_arg, directory, mode: string) -> st
 	_ = sqlite.bind_text(&stmt, 2, project_name)
 	_ = sqlite.bind_text(&stmt, 3, mode)
 	_ = sqlite.bind_text(&stmt, 4, directory)
-	_ = sqlite.bind_text(&stmt, 5, project_name)
+	_ = sqlite.bind_text(&stmt, 5, Now())
+	_ = sqlite.bind_text(&stmt, 6, project_name)
 	if _, serr := sqlite.step(&stmt); serr != "" {
 		return serr
 	}
@@ -122,7 +123,7 @@ StartSession :: proc(s: ^STORE, id, project_arg, directory, mode: string) -> str
 	}
 	stmt, err := sqlite.prepare(s.db, `
 		INSERT INTO sessions (id, project, ownership_mode, directory, started_at, runtime_lease_expires_at, local_creation_project)
-		VALUES (?, ?, ?, ?, datetime('now'), datetime('now', '+30 minutes'), ?)
+		VALUES (?, ?, ?, ?, ?, datetime('now', '+30 minutes'), ?)
 		ON CONFLICT(id) DO UPDATE SET
 		  project = CASE WHEN ifnull(trim(sessions.project), '') = '' THEN excluded.project ELSE sessions.project END,
 		  ownership_mode = CASE WHEN ifnull(trim(sessions.ownership_mode), '') = '' THEN excluded.ownership_mode ELSE sessions.ownership_mode END,
@@ -137,7 +138,8 @@ StartSession :: proc(s: ^STORE, id, project_arg, directory, mode: string) -> str
 	_ = sqlite.bind_text(&stmt, 2, project_name)
 	_ = sqlite.bind_text(&stmt, 3, mode)
 	_ = sqlite.bind_text(&stmt, 4, directory)
-	_ = sqlite.bind_text(&stmt, 5, project_name)
+	_ = sqlite.bind_text(&stmt, 5, Now())
+	_ = sqlite.bind_text(&stmt, 6, project_name)
 	if _, serr := sqlite.step(&stmt); serr != "" {
 		return serr
 	}

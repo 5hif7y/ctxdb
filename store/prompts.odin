@@ -4,7 +4,7 @@ import "../sqlite"
 import "../util"
 
 AddPrompt :: proc(s: ^STORE, p: AddPromptParams) -> (i64, string) {
-	content := util.StripPrivateTags(p.content)
+	content, _ := util.TruncateContent(util.StripPrivateTags(p.content), s.cfg.max_observation_length)
 	if content == "" {
 		return 0, ERR_CONTENT_REQUIRED
 	}
@@ -40,7 +40,7 @@ AddPrompt :: proc(s: ^STORE, p: AddPromptParams) -> (i64, string) {
 	_ = bind_nullable(&stmt, 2, p.source_inbox_id)
 	_ = sqlite.bind_text(&stmt, 3, p.session_id)
 	_ = sqlite.bind_text(&stmt, 4, content)
-	_ = bind_nullable(&stmt, 5, project_name)
+	_ = sqlite.bind_text(&stmt, 5, project_name)
 	if _, serr := sqlite.step(&stmt); serr != "" {
 		return 0, serr
 	}
@@ -50,7 +50,7 @@ AddPrompt :: proc(s: ^STORE, p: AddPromptParams) -> (i64, string) {
 // AddPromptIfMissing adds a prompt unless the session already holds the same content for the same project (engram
 // store.AddPromptIfMissing): the id of the one found or added, and whether it was added.
 AddPromptIfMissing :: proc(s: ^STORE, p: AddPromptParams) -> (i64, bool, string) {
-	content := util.StripPrivateTags(p.content)
+	content, _ := util.TruncateContent(util.StripPrivateTags(p.content), s.cfg.max_observation_length)
 	if content == "" {
 		return 0, false, ERR_CONTENT_REQUIRED
 	}
@@ -81,6 +81,7 @@ AddPromptIfMissing :: proc(s: ^STORE, p: AddPromptParams) -> (i64, bool, string)
 	}
 	added := p
 	added.project = project_name
+	added.content = content
 	id, aerr := AddPrompt(s, added)
 	return id, aerr == "", aerr
 }

@@ -2,6 +2,7 @@ package util
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:time"
 import "core:time/datetime"
 import "core:time/timezone"
@@ -28,6 +29,15 @@ FormatLocal :: proc(utc: string, allocator := context.allocator) -> string {
 
 @(private)
 parse_timestamp :: proc(text: string) -> (time.Time, bool) {
+	text := text
+	if len(text) > 20 && text[19] == '.' {
+		// A fraction of a second, which is not shown: SQLite's shape ends there, RFC 3339 goes on with its zone.
+		end := 20
+		for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			end += 1
+		}
+		text = strings.concatenate({text[:19], text[end:]}, context.temp_allocator)
+	}
 	if len(text) == 19 && text[4] == '-' && text[7] == '-' && text[10] == ' ' && text[13] == ':' && text[16] == ':' {
 		n :: proc(s: string) -> (v: i64, ok: bool) {
 			for c in s {

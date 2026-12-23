@@ -1,5 +1,8 @@
 package store
 
+import "core:fmt"
+import "core:time"
+
 import "../sqlite"
 
 Config :: struct {
@@ -64,20 +67,13 @@ Observation :: struct {
 	deleted_at:            string `json:"deleted_at,omitempty"`,
 }
 
-// Observation_State mirrors the virtual lifecycle field exposed by Engram.
-Observation_State :: enum {
-	active,
-	needs_review,
-}
+// The lifecycle engram derives from review_after: active, or needs_review once that date is past.
+STATE_ACTIVE :: "active"
+STATE_NEEDS_REVIEW :: "needs_review"
 
-// observation_state classifies review_after against the supplied now string.
-// Both values use SQLite's "YYYY-MM-DD HH:MM:SS" shape, so lexicographic
-// comparison is sufficient.
-observation_state :: proc(o: Observation, now: string) -> Observation_State {
-	if o.review_after == "" || now == "" {
-		return .active
-	}
-	return .needs_review if o.review_after <= now else .active
+// Both times are "YYYY-MM-DD HH:MM:SS", with or without a fraction, so they compare as text.
+observation_state :: proc(o: Observation, now: string) -> string {
+	return STATE_NEEDS_REVIEW if o.review_after != "" && o.review_after <= now else STATE_ACTIVE
 }
 
 SearchResult :: struct {
@@ -86,20 +82,22 @@ SearchResult :: struct {
 }
 
 SearchPreviewResult :: struct {
-	id:           i64    `json:"id"`,
-	sync_id:      string `json:"sync_id"`,
-	type:         string `json:"type"`,
-	title:        string `json:"title"`,
-	preview:      string `json:"preview"`,
-	truncated:    bool   `json:"truncated"`,
-	project:      string `json:"project,omitempty"`,
-	topic_key:    string `json:"topic_key,omitempty"`,
-	scope:        string `json:"scope"`,
-	org:          string `json:"org,omitempty"`,
-	review_after: string `json:"review_after,omitempty"`,
-	pinned:       bool   `json:"-"`,
-	created_at:   string `json:"created_at"`,
-	rank:         f64    `json:"rank"`,
+	id:           i64                   `json:"id"`,
+	sync_id:      string                `json:"sync_id"`,
+	type:         string                `json:"type"`,
+	title:        string                `json:"title"`,
+	preview:      string                `json:"preview"`,
+	truncated:    bool                  `json:"truncated"`,
+	project:      string                `json:"project,omitempty"`,
+	topic_key:    string                `json:"topic_key,omitempty"`,
+	scope:        string                `json:"scope"`,
+	org:          string                `json:"org,omitempty"`,
+	state:        string                `json:"state"`,
+	review_after: string                `json:"review_after,omitempty"`,
+	pinned:       bool                  `json:"pinned"`,
+	created_at:   string                `json:"created_at"`,
+	rank:         f64                   `json:"rank"`,
+	relations:    [dynamic]Annotation   `json:"relations,omitempty"`,
 }
 
 TimelineEntry :: struct {
@@ -153,8 +151,10 @@ AddObservationParams :: struct {
 }
 
 AddObservationResult :: struct {
-	id:       i64,
-	replayed: bool,
+	id:             i64,
+	replayed:       bool,
+	original_bytes: int, // of the content once redacted; over the store's limit it was cut
+	truncated:      bool,
 }
 
 UpdateObservationParams :: struct {
@@ -200,25 +200,6 @@ ProjectStats :: struct {
 	directories:       []string `json:"directories"`,
 }
 
-ContextOptions :: struct {
-	sessions:     int,
-	pinned:       int,
-	observations: int,
-	prompts:      int,
-	compact:      bool,
-	max_bytes:    int,
-}
-
-context_options_default :: proc() -> ContextOptions {
-	return ContextOptions{
-		sessions = 5,
-		pinned = 0,
-		observations = DEFAULT_MAX_CONTEXT_RESULTS,
-		prompts = 10,
-		max_bytes = 0,
-	}
-}
-
 // Stable error strings are part of ctxdb's CLI/MCP contract.
 ERR_OBSERVATION_NOT_FOUND :: "observation not found"
 ERR_SESSION_NOT_FOUND :: "session not found"
@@ -228,17 +209,11 @@ ERR_PROJECT_REQUIRED :: "project is required"
 ERR_OPERATION_CONFLICT :: "observation operation conflict"
 ERR_OPERATION_EXPIRED :: "observation operation expired"
 
-// Now returns a timestamp string ordered lexicographically with SQLite's
-// datetime() values. Microseconds keep ordering strict inside one session.
-Now :: proc(db: ^sqlite.DB) -> string {
-	stmt, err := sqlite.prepare(db, "SELECT datetime('now')")
-	if err != "" {
-		return ""
-	}
-	defer sqlite.finalize(&stmt)
-	has_row, serr := sqlite.step(&stmt)
-	if serr != "" || !has_row {
-		return ""
-	}
-	return sqlite.column_text(&stmt, 0)
+// Now is the time in UTC as engram's Now writes it, with nanoseconds: it orders the writes of one second, and still
+// sorts together with SQLite's datetime().
+Now :: proc() -> string {
+	now := time.now()
+	y, mo, d := time.date(now)
+	h, mi, s := time.clock(now)
+	return fmt.aprintf("%04d-%02d-%02d %02d:%02d:%02d.%09d", y, int(mo), d, h, mi, s, time.to_unix_nanoseconds(now) % 1_000_000_000)
 }

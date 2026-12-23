@@ -141,7 +141,7 @@ Export :: proc(s: ^store.STORE, dir, project_name: string) -> (Sync_Result, stri
 	entry := Chunk_Entry{
 		id = chunk_id,
 		created_by = created_by(),
-		created_at = store.Now(s.db),
+		created_at = store.Now(),
 		sessions = len(data.sessions),
 		memories = len(data.observations),
 		prompts = len(data.prompts),
