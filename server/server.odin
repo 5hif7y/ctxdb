@@ -12,6 +12,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 
+import "../diagnostic"
 import "../llm"
 import "../project"
 import "../store"
@@ -473,15 +474,11 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		}
 		return json_ok(result)
 	case path == "/doctor" && req.method == "GET":
-		stats, err := store.GetStats(s)
+		report, err := diagnostic.Run(s, query_string(req, "project"), query_string(req, "check"))
 		if err != "" {
-			return json_error(500, err)
+			return json_error(400, err)
 		}
-		return json_ok(struct {
-			status:   string      `json:"status"`,
-			database: string      `json:"database"`,
-			stats:    store.Stats `json:"stats"`,
-		}{status = "ok", database = store.DBPath(s), stats = stats})
+		return json_ok(report)
 	case:
 		return json_error(404, "not found")
 	}

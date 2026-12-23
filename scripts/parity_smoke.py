@@ -654,6 +654,104 @@ def mcp_errors(box: Box):
     assert broken["id"] is None and broken["error"]["code"] == -32700, broken
 
 
+# ─── Doctor ─────────────────────────────────────────────────────────────────
+
+@test
+def doctor(box: Box):
+    repo = git_dir(box.cwd / "right-name")
+    plain = box.cwd / "kept"
+    plain.mkdir()
+    box.run("save", "Fine", "all well", "--project", "p")
+    healthy = box.json("doctor", "--json")
+    assert healthy["status"] == "ok" and healthy["summary"]["total"] == 7 and healthy["database"].endswith("engram.db"), healthy
+    with box.db() as conn:
+        conn.execute("pragma foreign_keys = off")
+        conn.executemany("insert into sessions(id, project, ownership_mode, directory) values (?, ?, ?, ?)", [
+            ("moved", "wrong", "shared", str(repo)), ("manual-save-kept", "kept", "project_owned", str(plain)),
+            ("manual-save-nobody", "wrong", "project_owned", ""), ("manual-save-P", "wrong", "project_owned", ""),
+            ("adrift", "", None, ""), (" ", "wrong", "shared", "")])
+        conn.executemany("insert into observations(sync_id, session_id, type, title, content, project, created_at) values (?, ?, 'manual', ?, 'c', ?, '2024-05-06 07:08:09')", [
+            ("obs-1", "moved", "M", "wrong"), ("obs-2", "gone", "G1", "wrong"), ("obs-3", "gone", "G2", "wrong"),
+            ("obs-4", "shared-gone", "S1", "wrong"), ("obs-5", "shared-gone", "S2", "p"), ("obs-6", " ", "B", "wrong")])
+        conn.executemany("insert into memory_relations(sync_id, source_id, target_id) values (?, ?, ?)", [
+            ("rel-dead", "obs-x", "obs-y"), ("rel-half", "obs-1", "obs-y"), ("rel-live", "obs-1", "obs-2")])
+    done = box.raw("doctor", "--json")
+    report = json.loads(done.stdout)
+    assert done.returncode == 1 and report["status"] == "blocked", report["status"]
+    found = {c["check_id"]: [f["evidence"] for f in c.get("findings", [])] for c in report["checks"]}
+    assert [e["session_id"] for e in found["session_project_directory_mismatch"]] == ["moved"], found
+    assert found["session_project_directory_mismatch"][0]["directory_project"] == "right-name", found
+    assert [e["session_id"] for e in found["manual_session_name_project_mismatch"]] == ["manual-save-P"], found
+    assert found["invalid_session_identity"][0]["observation_count"] == 1, found
+    assert [(e["session_id"], e["project"], e["observation_count"]) for e in found["orphaned_observation_session"]] == [
+        ("gone", "wrong", 2), ("shared-gone", "p", 1), ("shared-gone", "wrong", 1)], found
+    assert found["orphaned_pending_relations"][0]["sample"] == ["rel-dead"] and found["orphaned_pending_relations"][0]["one_endpoint_missing"] == 1, found
+    assert [e["session_id"] for e in found["unowned_session_project"]] == ["adrift"], found
+    assert found["sqlite_lock_contention"] == [], found
+    text = box.raw("doctor", "--project", "p", "--check", "orphaned_observation_session").stdout
+    assert "1 finding(s)" in text and "shared-gone" in text and "Checks:   1" in text, text
+    assert "invalid diagnostic check" in box.fails("doctor", "--check", "nothing")
+    assert json.loads(box.text("mem_doctor", {"check": "sqlite_lock_contention"}))["status"] == "ok"
+
+
+@test
+def doctor_repair(box: Box):
+    repo = git_dir(box.cwd / "right-name")
+    other = git_dir(box.cwd / "aliased-repo")
+    box.run("save", "Fine", "all well", "--project", "p")
+    with box.db() as conn:
+        conn.execute("pragma foreign_keys = off")
+        conn.executemany("insert into sessions(id, project, ownership_mode, directory) values (?, ?, ?, ?)", [
+            ("moved", "wrong", "shared", str(repo)), ("vetoed", "wrong", "shared", str(other)), ("manual-save-P", "wrong", "project_owned", ""),
+            ("manual-save-nobody", "wrong", "project_owned", ""), ("\t", "wrong", "shared", "")])
+        conn.executemany("insert into observations(sync_id, session_id, type, title, content, project, created_at) values (?, ?, 'manual', ?, 'c', ?, '2024-05-06 07:08:09')", [
+            ("obs-1", "moved", "M", "wrong"), ("obs-2", "gone", "G1", "wrong"), ("obs-3", "moved", "Other", "p"),
+            ("obs-4", "shared-gone", "S1", "wrong"), ("obs-5", "shared-gone", "S2", "p"), ("obs-6", "\t", "B", "wrong")])
+        conn.execute("insert into project_aliases(kind, alias_key, project) values ('cwd', ?, 'elsewhere')", (str(other),))
+        conn.execute("insert into memory_relations(sync_id, source_id, target_id) values ('rel-dead', 'obs-x', 'obs-y'), ('rel-half', 'obs-1', 'obs-y')")
+    def repair(check, *args, code=0):
+        done = box.raw("doctor", "repair", "--check", check, *args)
+        assert done.returncode == code, done
+        return json.loads(done.stdout)
+    everything = lambda: box.rows("select id, project from sessions order by id") + box.rows("select sync_id, session_id, project from observations order by id")
+    before = everything()
+    for mode, status in (("--plan", "planned"), ("--dry-run", "dry_run")):
+        plan = repair("session_project_directory_mismatch", "--project", "wrong", mode)
+        assert plan["status"] == status and "backup_path" not in plan, plan
+        move, = plan["actions"]
+        assert (move["session_id"], move["to"], move["observations"]) == ("moved", "right-name", 1), plan
+        assert [s["reason_code"] for s in plan["skipped"]] == ["project_alias_contradicts_reclassification"], plan
+    assert everything() == before and not (box.data / "backups").exists(), "a plan writes nothing"
+    applied = repair("session_project_directory_mismatch", "--project", "wrong", "--apply")
+    assert applied["status"] == "applied", applied
+    assert box.rows("select project from sessions where id = 'moved'") == [("right-name",)]
+    assert box.rows("select title, project from observations where session_id = 'moved' order by id") == [("M", "right-name"), ("Other", "p")]
+    with sqlite3.connect(applied["backup_path"]) as backup:
+        assert backup.execute("select project from sessions where id = 'moved'").fetchone() == ("wrong",), "the backup is of before"
+    backup.close()
+    assert repair("session_project_directory_mismatch", "--project", "wrong", "--apply")["status"] == "noop"
+
+    named = repair("manual_session_name_project_mismatch", "--project", "wrong", "--apply")
+    assert [a["to"] for a in named["actions"]] == ["p"] and [s["reason_code"] for s in named["skipped"]] == ["manual_name_unknown_project"], named
+    assert box.rows("select project, ownership_mode from sessions where id = 'manual-save-P'") == [("p", "project_owned")]
+
+    placed = repair("orphaned_observation_session", "--project", "wrong", "--apply")
+    assert [a["session_id"] for a in placed["actions"]] == ["gone"] and [s["session_id"] for s in placed["skipped"]] == ["shared-gone"], placed
+    assert box.rows("select started_at, ended_at from sessions where id = 'gone'") == [("2024-05-06 07:08:09",) * 2]
+
+    assert repair("invalid_session_identity", "--project", "wrong", "--dry-run", code=1)["status"] == "blocked"
+    assert repair("invalid_session_identity", "--project", "wrong", "--dry-run", "--replacement-id", "gone", code=1)["skipped"][0]["reason_code"] == "identity_repair_blocked"
+    renamed = repair("invalid_session_identity", "--project", "wrong", "--apply", "--replacement-id", "found-again", "--source-id=\t")
+    assert renamed["status"] == "applied", renamed
+    assert box.rows("select session_id from observations where sync_id = 'obs-6'") == [("found-again",)]
+
+    assert repair("orphaned_pending_relations", "--apply")["actions"][0]["relations"] == 1
+    assert box.rows("select sync_id, judgment_status from memory_relations order by id") == [("rel-dead", "orphaned"), ("rel-half", "pending")]
+    box.fails("doctor", "repair", "--check", "sqlite_lock_contention", "--project", "p", "--plan")
+    box.fails("doctor", "repair", "--check", "orphaned_pending_relations")
+    box.fails("doctor", "repair", "--check", "orphaned_pending_relations", "--plan", "--apply")
+
+
 def main() -> int:
     global BINARY
     parser = argparse.ArgumentParser()

@@ -56,7 +56,8 @@ parse_args :: proc(usage: string, args: []string, value_flags: []string, switche
 				i += 1
 				value = args[i]
 			}
-			if strings.trim_space(value) == "" {
+			// --source-id=" " names a session whose id is blank, which is what is wrong with it.
+			if strings.trim_space(value) == "" && !(name == "--source-id" && inline > 0) {
 				usage_error(out, cat(name, " requires a value"))
 			}
 			list := out.values[name]

@@ -8,6 +8,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
+import "diagnostic"
 import "mcp"
 import "server"
 import "setup"
@@ -167,28 +168,81 @@ run_migrate_copy :: proc(args: []string) {
 	}
 }
 
-DOCTOR_USAGE :: "doctor [--json]"
+DOCTOR_USAGE :: "doctor [--project NAME] [--check CODE] [--json]\n       ctxdb doctor repair --check CODE [--project NAME] (--plan|--dry-run|--apply) [--replacement-id ID [--source-id=ID]]"
 
+// It exits 1 when something is blocked or a check fails; warnings are only told.
 run_doctor :: proc(args: []string) {
-	a := parse_args(DOCTOR_USAGE, args, {}, {"--json"})
+	if len(args) > 0 && args[0] == "repair" {
+		run_doctor_repair(args[1:])
+		return
+	}
+	a := parse_args(DOCTOR_USAGE, args, {"--project", "--check"}, {"--json"})
 	s := open_store()
 	defer store.Close(s)
-	stats, err := store.GetStats(s)
+	report, err := diagnostic.Run(s, flag(a, "--project"), flag(a, "--check"))
 	if err != "" {
 		fail(err)
 	}
 	if has_flag(a, "--json") {
-		print_json(struct {
-			status:    string      `json:"status"`,
-			version:   string      `json:"version"`,
-			sqlite:    string      `json:"sqlite"`,
-			database:  string      `json:"database"`,
-			tables_ok: bool        `json:"tables_ok"`,
-			stats:     store.Stats `json:"stats"`,
-		}{"ok", util.VERSION, store.SQLiteVersion(), store.DBPath(s), true, stats})
-		return
+		print_json(report)
+	} else {
+		print_report(report)
 	}
-	fmt.println("ctxdb Doctor")
-	fmt.printf("  Status:       ok\n")
-	fmt.printf("  Database:     %s\n", store.DBPath(s))
+	if report.status == "blocked" || report.status == "error" {
+		os.exit(1)
+	}
+}
+
+@(private = "file")
+print_report :: proc(report: diagnostic.Report) {
+	fmt.printf("ctxdb Doctor: %s\n", report.status)
+	if report.project != "" {
+		fmt.printf("Project:  %s\n", report.project)
+	}
+	fmt.printf("Database: %s (SQLite %s)\n", report.database, report.sqlite)
+	fmt.printf("Checks:   %d ok=%d warnings=%d blocked=%d errors=%d\n\n", report.summary.total, report.summary.ok,
+		report.summary.warnings, report.summary.blocked, report.summary.errors)
+	for check in report.checks {
+		fmt.printf("[%s] %s — %s\n", check.result, check.check_id, check.message)
+		if len(check.findings) > 0 {
+			fmt.printf("  why: %s\n", check.why)
+		}
+		for f in check.findings {
+			fmt.printf("  - %s\n    next: %s\n", f.message, f.safe_next_step)
+		}
+	}
+}
+
+// What it would do or did, always in JSON: it is what a review or a script reads (engram's doctor repair).
+@(private = "file")
+run_doctor_repair :: proc(args: []string) {
+	a := parse_args(cat("doctor repair --check CODE [--project NAME] (--plan|--dry-run|--apply) [--replacement-id ID [--source-id=ID]]\nchecks: ", strings.join(diagnostic.REPAIRABLE, ", ")),
+		args, {"--project", "--check", "--replacement-id", "--source-id"}, {"--plan", "--dry-run", "--apply"})
+	options := diagnostic.Repair_Options{project = flag(a, "--project"), check = flag(a, "--check"), replacement_id = flag(a, "--replacement-id")}
+	if options.check == "" {
+		usage_error(a, "--check is required")
+	}
+	if has_flag(a, "--source-id") {
+		options.source_id = flag(a, "--source-id")
+	}
+	modes := 0
+	for name, mode in ([diagnostic.Mode]string{.plan = "--plan", .dry_run = "--dry-run", .apply = "--apply"}) {
+		if has_flag(a, name) {
+			options.mode = mode
+			modes += 1
+		}
+	}
+	if modes != 1 {
+		usage_error(a, "pass one of --plan, --dry-run and --apply")
+	}
+	s := open_store()
+	defer store.Close(s)
+	repair, err := diagnostic.RunRepair(s, options)
+	if err != "" {
+		fail(err)
+	}
+	print_json(repair)
+	if repair.status == "blocked" {
+		os.exit(1)
+	}
 }

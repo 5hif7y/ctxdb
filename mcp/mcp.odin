@@ -14,8 +14,8 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
+import "../diagnostic"
 import "../project"
-import "../sqlite"
 import "../store"
 import "../util"
 
@@ -457,7 +457,10 @@ tool_list :: proc() -> [dynamic]Tool {
 	append(&tools, Tool{
 		name = "mem_doctor",
 		description = "Read-only operational diagnostics for the local store.",
-		inputSchema = schema(map[string]Property{}),
+		inputSchema = schema(map[string]Property{
+			"project" = str_prop("Only this project's findings; those that belong to no project always show"),
+			"check" = str_prop(strings.concatenate({"Only this check: ", diagnostic.Codes()})),
+		}),
 	})
 	return tools
 }
@@ -687,7 +690,7 @@ handle_tool_call :: proc(s: ^store.STORE, default_project: string, id: json.Valu
 	case "mem_merge_projects":
 		handle_merge_projects(s, id, args)
 	case "mem_doctor":
-		handle_doctor(s, id)
+		handle_doctor(s, id, args)
 	case:
 		write_tool_error(id, cat("unknown tool: ", name))
 	}
@@ -1526,26 +1529,11 @@ handle_merge_projects :: proc(s: ^store.STORE, id: json.Value, args: json.Object
 	write_tool_result(id, text)
 }
 
-handle_doctor :: proc(s: ^store.STORE, id: json.Value) {
-	stats, err := store.GetStats(s)
+handle_doctor :: proc(s: ^store.STORE, id: json.Value, args: json.Object) {
+	report, err := diagnostic.Run(s, arg_string(args, "project"), arg_string(args, "check"))
 	if err != "" {
 		write_tool_error(id, err)
 		return
-	}
-	report := struct {
-		status:       string      `json:"status"`,
-		version:      string      `json:"version"`,
-		sqlite:       string      `json:"sqlite"`,
-		database:     string      `json:"database"`,
-		tables_ok:    bool        `json:"tables_ok"`,
-		stats:        store.Stats `json:"stats"`,
-	}{
-		status = "ok",
-		version = SERVER_VERSION,
-		sqlite = sqlite.libversion(),
-		database = store.DBPath(s),
-		tables_ok = store.table_exists(s, "observations") && store.table_exists(s, "observations_fts"),
-		stats = stats,
 	}
 	text, _ := json_text(report)
 	write_tool_result(id, text)
