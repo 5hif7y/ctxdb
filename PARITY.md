@@ -73,59 +73,48 @@ the source wins.
   vault.
 - The HTTP API implements the local route subset and does not implement cloud
   auth/dashboard routes.
+- **No daemon** (`run`, `ps`, `stop`, `logs`, `restart`) and no managed runtime (generation fence, session leases by
+  host, identity repair, `instance-id`, the ambiguous-runtime-session check): each command opens the store, works and
+  exits, and `serve` runs in the foreground until Ctrl+C.
+- **No agent hooks** (`hook claude|codex|resolve-hook-project`), `protocol-mode` or per-agent installers: they belong to
+  an agent's plugin; a hook can call `ctxdb save`, `context` or `prompt save` itself.
+- **No binary self-test** (`engram test`): `scripts/smoke.py` tests the built binary from outside.
+- **MCP answers are not engram's wire shapes**: no project envelope on every tool, `recovery_token`,
+  `project_choice_reason`, tool profiles (`--tools`) or annotations. They serve a long conversation between a host and a
+  server; a command names its project or its directory, and `ctxdb projects current` says which one it resolves.
+- **HTTP answers are ctxdb's own shapes** (`/sessions/{id}/end`, `/projects`, `/health`, error codes) and the routes are
+  the ones it had: no engram client talks to it.
+- **The repository identity binding is read, never written**: a `.git/engram-project-identity.json` that engram left
+  decides the name, but ctxdb writes nothing in a repository's `.git` because of a query. The implicit-git collision
+  advisory needs that file's id, so it is not here.
+- **No cloud rows to manage**: `conflicts deferred`, `conflicts prune` and the doctor's journal and sync-target checks
+  look after queues only cloud sync fills; ctxdb never writes them and leaves those of an engram store untouched.
+- **No `projects alias`**: in engram an alias does not change what a save or a search resolves yet, it only vetoes doctor
+  repairs; `.engram/config.json` and `--project` already name a project. Aliases an engram store holds do veto them here.
 - Python scripts are auxiliary tests only. They are never invoked by the binary.
 
 ## Local parity tasks (SQLite, Windows)
 
-Measured against engram on 2026-12-09; cloud, Postgres, auth and marketplace installers are out of scope.
-Sizes: S under 50 lines, M 50-200, L over 200. In order of impact for a local user.
+Measured against engram on 2026-12-09, triaged on 2026-12-23 with one question for each point: does it serve a local
+command-line tool? What does is done here in full, with its test in `scripts/smoke.py`. What does not is in
+"Deliberate differences", with its reason. MCP over stdio, the HTTP API and the TUI stay as they are: thin fronts over
+the same store, fixed where they are wrong, not extended to engram's wire shapes.
 
-1. ~~**MCP argument contracts**~~ — done: summary, prompt, timeline (MCP and HTTP) and consolidate as engram (S-M each): `mem_session_summary` takes `content` (session optional, does not
-   end it); `mem_timeline` takes `observation_id` and `project` (and HTTP `/timeline`); `mem_consolidate`
-   takes `ids_to_delete`, `new_title`, `new_content`, `expected_project`, `confirm`, `fingerprint` and returns
-   `{status, plan, survivor, soft_deleted_ids}`; `mem_save_prompt` has `session_id` optional, `directory`/`cwd`.
-2. **FTS and migration safety** (M): ~~tokenizer `trigram remove_diacritics 1`; compare FTS DDL, columns and
-   triggers and rebuild them as engram's `migrateFTS`~~ (done; the tokenizer only where SQLite has it); left:
-   `PRAGMA user_version` (refuse a newer store) and the `.migrate.lock` around migrations.
-3. **Old engram.db upgrades** (M): rebuild a legacy observations table, migrate `sync_chunks`, normalize
-   legacy rows (`updated_at`, `sync_id`, scope, counts), fill NULL prompt `project`/`sync_id`; the missing
-   indexes (topic, dedupe, deleted, sync_id, scope, `LOWER(project)`, unique `idx_prompts_source_inbox`);
-   Unicode topic identity (`appendUnicodeTopicIdentity`).
-4. **Project envelope and errors** (L): `{project, project_source, project_path, result, warning}` on every
-   tool; `mem_save`'s `id`, `sync_id`, `state`, `review_after`, `truncation`, `judgment_required`,
-   `candidates[]`; `error_code`/`available_projects`/`hint` for engram's codes; `project_choice_reason` and the
-   5-minute `recovery_token`.
-5. **Project detection** (M): lowercase remote-derived names, NFC, worktrees to the main checkout, the
-   repository identity binding, noise directories skipped in the child scan, config names with path or
-   control characters rejected, the implicit-git collision advisory.
-6. **Doctor** (L, ~600-900): engram's local checks (session/project mismatches, invalid identity, orphaned
-   observations and relations, unowned projects, SQLite lock contention, ambiguous runtime sessions),
-   `--project`/`--check`, `repair --plan|--dry-run|--apply` with a backup, MCP `mem_doctor` arguments.
-7. **Context and search** (M): `mem_context` `max_bytes` (16384, cap 65536), `compact`, `older_history`,
-   pinned cap 20; `mem_search` `response_format=compact`, relation annotations, `scope=personal` across
-   projects; `mem_get_observation` `include_history`/`history_cursor`.
-8. **Fingerprints** (M): consolidation v2 as engram (SHA-256 of Go's HTML-escaping `json.Marshal` over all its
-   fields; today ctxdb's preview and engram's are not interchangeable, and a change to type, topic, org,
-   review date or counts does not invalidate a preview); the replay fingerprint over the project as requested,
-   before owner resolution.
-9. **Windows CLI** (S-M): `init` splits paths on backslashes too; a positional `serve` port wins over
-   `ENGRAM_PORT`; unknown arguments rejected; SQLite temp directory pinned under the data dir;
-   USERPROFILE/LOCALAPPDATA home fallback; relative `ENGRAM_DATA_DIR` accepted; no arguments exits 1.
-10. **Conflict scan** (M): `--cursor`, `--since`, `--all`, `next_cursor` (today only the first 100 rows),
-    `--concurrency`, `--timeout-per-call`, `--yes`, `--dry-run`, `conflicts prune`.
-11. **Local git sync** (M-L): incremental chunks (new rows only), manifest v2 ownership, chunk `mutations` and
-    `review_clears` applied.
-12. **Local lifecycle** (L): `hook` subcommands (Claude, Codex, resolve-hook-project); daemon verbs `run [-d]`,
-    `ps`, `stop`, `logs [-f]`, `restart`; managed runtime sessions, generation fence, identity repair;
-    `mcp --tools=PROFILE`/`ENGRAM_TOOLS`, instructions, annotations; `test`, `protocol-mode`, `instance-id`;
-    `projects alias|consolidate|rescue-ownership`, `prune --paths-only`, `merge` requiring `--dry-run|--apply`.
-13. **Small fixes** (S each): HTTP shapes (`/sessions/{id}/end` "completed", `POST /sessions` 409 codes,
-    `/projects` `{projects, count}`, `/health` `instance_id`/`capabilities`, error `code`, `/search` without
-    `q` 400), `?expected_project=` on PATCH/DELETE, PATCH keeping explicit `""`, `%XX` at the end of a value;
-    remaining local routes; passive capture as engram (type `passive`, `##`/`###` only, UTF-8-safe title);
-    prompts truncated at 50,000 bytes; microsecond timestamps and `FormatLocal` reading fractional ones; text
-    output where engram prints text (conflicts, sync, import, merge); TUI Unicode search, clipboard, session
-    delete; export without relation `id` and keeping `confidence: 0`.
+| # | Task | Done here | Not applicable |
+|---|---|---|---|
+| 1 | MCP argument contracts | [x] all of it | |
+| 2 | FTS and migration safety | [x] tokenizer, FTS rebuild; [ ] `PRAGMA user_version`, `.migrate.lock` | |
+| 3 | Old engram.db upgrades | [ ] legacy observations table, `sync_chunks`, `sync_apply_deferred` in engram's shape (ctxdb's own could not be opened by engram), row normalization, indexes, Unicode topic identity | |
+| 4 | Project envelope and errors | [ ] the save's full result (`save --json`, `mem_save`), `projects current`, the candidates of an ambiguous directory | envelope on every MCP tool, `recovery_token`, `project_choice_reason` |
+| 5 | Project detection | [ ] NFC, lowercase remotes, worktrees, noise directories, config name checks, an existing repository binding is honored | creating the binding, the collision advisory that needs it |
+| 6 | Doctor | [ ] the seven local checks, `--project`, `--check`, `repair --plan/--dry-run/--apply` with a backup | cloud journal and sync target checks, ambiguous runtime sessions |
+| 7 | Context and search | [ ] `context` limits, `--compact`, `--older-history`, pinned cap; `search` compact, relation annotations, personal scope; `get --history` | |
+| 8 | Fingerprints | [ ] consolidation v2, replay over the project as requested | |
+| 9 | Windows CLI | [ ] all of it | |
+| 10 | Conflict scan | [ ] cursor, since, all, concurrency, timeout, confirmation | `conflicts deferred`, `conflicts prune` |
+| 11 | Local git sync | [ ] incremental chunks, ownership, mutations, review clears | |
+| 12 | Local lifecycle | [ ] `projects merge` explicit, `consolidate`, `prune --paths-only`, `rescue-ownership` | hooks, daemon verbs, managed runtime, MCP profiles, `test`, `protocol-mode`, `instance-id`, `projects alias` |
+| 13 | Small fixes | [ ] HTTP bugs, passive capture, prompt limit, timestamps, text output, TUI, relation export | HTTP response shapes and the remaining routes |
 
 Already matching: the 15-minute dedupe window, topic upsert, 50,000-byte truncation and its marker, `<private>`
 redaction, FTS sanitizing and the LIKE fallback, the v1 save fingerprint, pragmas, the Obsidian exporter, and the
