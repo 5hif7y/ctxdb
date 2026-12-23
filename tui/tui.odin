@@ -9,10 +9,10 @@ package tui
 import "core:fmt"
 import "core:os"
 import "core:strings"
-import "core:sys/posix"
 import "core:unicode/utf8"
 
 import "../store"
+import "../util"
 
 CLEAR :: "\x1b[2J\x1b[H"
 HIDE_CURSOR :: "\x1b[?25l"
@@ -76,6 +76,7 @@ Model :: struct {
 	project:       string,
 	all_projects:  bool,
 	should_quit:   bool,
+	deleting:      string, // the session waiting for a "y"
 }
 
 Run :: proc(s: ^store.STORE, project_name: string) -> string {
@@ -90,10 +91,16 @@ Run :: proc(s: ^store.STORE, project_name: string) -> string {
 	fmt.print(HIDE_CURSOR)
 	defer fmt.print(SHOW_CURSOR + RESET)
 
+	// Drawn again after a key or a change of size, not ten times a second.
+	changed := true
 	for !model.should_quit {
-		model.width, model.height = terminal_size()
-		render(&model)
+		width, height := terminal_size()
+		if changed || width != model.width || height != model.height {
+			model.width, model.height = width, height
+			render(&model)
+		}
 		event := read_key()
+		changed = event.key != .none
 		update(&model, event)
 	}
 	return ""
@@ -155,7 +162,22 @@ read_key :: proc() -> Key_Event {
 		return Key_Event{key = .escape}
 	case:
 		if b >= 32 {
-			r, _ := utf8.decode_rune(buf[:])
+			// The rest of a character of several bytes comes right behind.
+			bytes: [4]u8
+			bytes[0] = b
+			size := 1
+			switch {
+			case b >= 0xf0: size = 4
+			case b >= 0xe0: size = 3
+			case b >= 0xc0: size = 2
+			}
+			for i in 1 ..< size {
+				next, ok := read_byte_timeout()
+				if !ok { return Key_Event{key = .none} }
+				bytes[i] = next
+			}
+			r, _ := utf8.decode_rune(bytes[:size])
+			if r == utf8.RUNE_ERROR { return Key_Event{key = .none} }
 			return Key_Event{key = .rune, ch = r}
 		}
 	}
@@ -172,9 +194,19 @@ read_byte_timeout :: proc() -> (u8, bool) {
 // ─── Update ─────────────────────────────────────────────────────────────────
 
 update :: proc(m: ^Model, event: Key_Event) {
+	if event.key == .none {
+		return
+	}
 	if event.key == .ctrl_c {
 		m.should_quit = true
 		return
+	}
+	if m.deleting != "" {
+		confirm_delete(m, event)
+		return
+	}
+	if m.screen != .search {
+		m.status = ""
 	}
 	if event.key == .escape {
 		back(m)
@@ -251,11 +283,13 @@ update_dashboard :: proc(m: ^Model, event: Key_Event) {
 update_search :: proc(m: ^Model, event: Key_Event) {
 	#partial switch event.key {
 	case .backspace:
-		if len(m.query) > 0 { pop(&m.query) }
+		_, size := utf8.decode_last_rune(m.query[:])
+		resize(&m.query, len(m.query) - size)
 	case .enter:
 		run_search(m)
 	case .rune:
-		if event.ch < 128 { append(&m.query, u8(event.ch)) }
+		encoded, size := utf8.encode_rune(event.ch)
+		append(&m.query, ..encoded[:size])
 	}
 }
 
@@ -292,6 +326,18 @@ update_observations :: proc(m: ^Model, event: Key_Event, screen: Observation_Scr
 			m.screen = .detail
 			m.scroll = 0
 		}
+	case .rune:
+		if event.ch == 'c' && m.cursor < len(m.observations) {
+			copy_observation(m, m.observations[m.cursor])
+		}
+	}
+}
+
+copy_observation :: proc(m: ^Model, o: store.Observation) {
+	if copy_to_clipboard(o.content) {
+		m.status = fmt.aprintf("Copied #%d to the clipboard", o.id)
+	} else {
+		m.status = "The clipboard could not be opened"
 	}
 }
 
@@ -308,6 +354,10 @@ update_results :: proc(m: ^Model, event: Key_Event) {
 			m.screen = .detail
 			m.scroll = 0
 		}
+	case .rune:
+		if event.ch == 'c' && m.cursor < len(m.results) {
+			copy_observation(m, store.AsObservation(m.results[m.cursor]))
+		}
 	}
 }
 
@@ -318,8 +368,11 @@ update_detail :: proc(m: ^Model, event: Key_Event) {
 	case .up:
 		m.scroll = max(m.scroll - 1, 0)
 	case .rune:
-		if event.ch == 't' {
+		switch event.ch {
+		case 't':
 			load_timeline(m)
+		case 'c':
+			copy_observation(m, m.focus)
 		}
 	}
 }
@@ -352,7 +405,30 @@ update_sessions :: proc(m: ^Model, event: Key_Event) {
 			m.cursor = 0
 			m.screen = .session_detail
 		}
+	case .rune:
+		if event.ch == 'd' && m.cursor < len(m.sessions) {
+			m.deleting = m.sessions[m.cursor].id
+			m.status = fmt.aprintf("Delete session %s and its prompts? y/n", m.deleting)
+		}
 	}
+}
+
+// Only "y" deletes, and only a session without observations: the store refuses the others.
+confirm_delete :: proc(m: ^Model, event: Key_Event) {
+	session := m.deleting
+	m.deleting = ""
+	m.status = ""
+	if event.key != .rune || (event.ch != 'y' && event.ch != 'Y') {
+		return
+	}
+	if err := store.DeleteSession(m.s, session); err != "" {
+		m.status = err
+		return
+	}
+	cursor := m.cursor
+	load_sessions(m)
+	m.cursor = min(cursor, max(len(m.sessions) - 1, 0))
+	m.status = fmt.aprintf("Session %s deleted", session)
 }
 
 update_session_detail :: proc(m: ^Model, event: Key_Event) {
@@ -483,7 +559,7 @@ render_results :: proc(m: ^Model, b: ^strings.Builder) {
 		if index == m.cursor { marker = "› " }
 		fmt.sbprintf(b, "%s%s#%d [%s] %s%s\n", index == m.cursor ? PINK : RESET, marker, r.id, r.type, truncate(r.title, m.width - 20), RESET)
 	}
-	footer(b, "j/k navigate • enter open • esc back")
+	footer(b, "j/k navigate • enter open • c copy • esc back")
 }
 
 render_observation_list :: proc(m: ^Model, b: ^strings.Builder, title: string) {
@@ -499,7 +575,7 @@ render_observation_list :: proc(m: ^Model, b: ^strings.Builder, title: string) {
 		if index == m.cursor { marker = "› " }
 		fmt.sbprintf(b, "%s%s#%d [%s] %s%s\n", index == m.cursor ? PINK : RESET, marker, obs.id, obs.type, truncate(obs.title, m.width - 20), RESET)
 	}
-	footer(b, "j/k navigate • enter open • esc back")
+	footer(b, "j/k navigate • enter open • c copy • esc back")
 }
 
 render_detail :: proc(m: ^Model, b: ^strings.Builder) {
@@ -512,7 +588,7 @@ render_detail :: proc(m: ^Model, b: ^strings.Builder) {
 		fmt.sbprintf(b, "  %s\n", line)
 	}
 	defer delete(lines)
-	footer(b, "j/k scroll • t timeline • esc back")
+	footer(b, "j/k scroll • t timeline • c copy • esc back")
 }
 
 render_timeline :: proc(m: ^Model, b: ^strings.Builder) {
@@ -537,9 +613,9 @@ render_sessions :: proc(m: ^Model, b: ^strings.Builder) {
 		if index == m.cursor { marker = "› " }
 		summary := ""
 		if sess.summary != "" { summary = cat(" — ", truncate(sess.summary, 40)) }
-		fmt.sbprintf(b, "%s%s%s  %s (%d obs)%s%s\n", index == m.cursor ? PINK : RESET, marker, sess.id, sess.started_at, sess.observation_count, summary, RESET)
+		fmt.sbprintf(b, "%s%s%s  %s (%d obs)%s%s\n", index == m.cursor ? PINK : RESET, marker, sess.id, util.FormatLocal(sess.started_at, context.temp_allocator), sess.observation_count, summary, RESET)
 	}
-	footer(b, "j/k navigate • enter open • esc back")
+	footer(b, "j/k navigate • enter open • d delete • esc back")
 }
 
 window_start :: proc(cursor, length, visible: int) -> int {

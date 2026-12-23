@@ -179,22 +179,20 @@ check_result :: proc(code: string, findings: []Finding, evidence: json.Object) -
 facts :: proc(pairs: ..any) -> json.Object {
 	out := make(json.Object)
 	for i := 0; i + 1 < len(pairs); i += 2 {
-		name := pairs[i].(string)
+		name := strings.clone(pairs[i].(string))
 		switch v in pairs[i + 1] {
 		case string:
-			out[name] = json.String(v)
+			out[name] = json.String(strings.clone(v))
 		case int:
 			out[name] = json.Integer(v)
 		case bool:
 			out[name] = json.Boolean(v)
 		case []string:
-			list := make(json.Array, 0, len(v))
-			for text in v {
-				append(&list, json.Value(json.String(strings.clone(text))))
+			list := make(json.Array, len(v))
+			for text, n in v {
+				list[n] = json.String(strings.clone(text))
 			}
 			out[name] = list
-		case json.Array:
-			out[name] = v
 		case:
 			panic("facts: a value of an unknown type")
 		}

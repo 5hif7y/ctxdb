@@ -1,6 +1,8 @@
 #+build !windows
 package tui
 
+import "core:encoding/base64"
+import "core:fmt"
 import "core:os"
 import "core:sys/posix"
 
@@ -36,4 +38,14 @@ disable_raw :: proc(state: ^Raw_State) {
 // Reads what the terminal has, up to len(buf) bytes; 0 after a tenth of a second with nothing.
 raw_read :: proc(buf: []u8) -> (int, os.Error) {
 	return os.read(os.stdin, buf)
+}
+
+// copy_to_clipboard asks the terminal to put text on the clipboard, with OSC 52, as engram does: it works over SSH too.
+copy_to_clipboard :: proc(text: string) -> bool {
+	encoded, err := base64.encode(transmute([]u8)text, allocator = context.temp_allocator)
+	if err != nil {
+		return false
+	}
+	fmt.printf("\x1b]52;c;%s\a", encoded)
+	return true
 }

@@ -377,30 +377,62 @@ def init_and_home(box: Box):
         assert (home / ".engram" / "tmp" / "sqlite").is_dir()
 
 
-@test
-def serve_port(box: Box):
+@contextlib.contextmanager
+def serving(box: Box, port_env: int | None = None):
+    """A running ctxdb serve, and a function that calls it: (method, path, body) to (status, answer)."""
     import socket
+    import urllib.error
     import urllib.request
-    def free() -> int:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            return sock.getsockname()[1]
-    given, from_env = free(), free()
-    server = subprocess.Popen([str(BINARY), "serve", str(given)], cwd=box.cwd, env=box.env({"ENGRAM_PORT": str(from_env)}),
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = subprocess.Popen([str(BINARY), "serve", str(port)], cwd=box.cwd, env=box.env({"ENGRAM_PORT": str(port_env)} if port_env else None),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def call(method: str, path: str, body=None):
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(request, timeout=5) as answer:
+                return answer.status, json.loads(answer.read() or b"null")
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read() or b"null")
+
     try:
         for _ in range(100):
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{given}/health", timeout=2) as answer:
-                    assert json.load(answer)["status"] == "ok"
+                call("GET", "/health")
                 break
             except OSError:
                 time.sleep(0.05)
         else:
-            raise AssertionError("the port given does not answer")
+            raise AssertionError("the server does not answer")
+        yield call
     finally:
         server.kill()
         server.wait()
+
+
+@test
+def http_api(box: Box):
+    box.run("save", "Café", "first text", "--project", "p", "--topic", "a/b")
+    with serving(box, port_env=1) as call:  # the port given wins over ENGRAM_PORT
+        assert call("GET", "/health")[1]["status"] == "ok"
+        assert call("GET", "/search?project=p")[0] == 400 and call("GET", "/search?q=%20&project=p")[0] == 400
+        assert [o["title"] for o in call("GET", "/search?project=p&q=caf%C3%A9")[1]] == ["Café"], "an escape at the end of a value"
+        # Only what the body has changes, and an empty string is something.
+        status, obs = call("PATCH", "/observations/1", {"topic_key": ""})
+        assert status == 200 and "topic_key" not in obs and obs["content"] == "first text", obs
+        assert call("PATCH", "/observations/1", {"title": ""})[0] == 400
+        assert call("PATCH", "/observations/1?expected_project=q", {"title": "X"})[0] == 409
+        assert call("PATCH", "/observations/1?expected_project=", {"title": "X"})[0] == 400
+        assert call("PATCH", "/observations/1?expected_project=p", {"title": "Y"})[1]["title"] == "Y"
+        assert call("DELETE", "/observations/1?expected_project=q")[0] == 409 and call("DELETE", "/observations/77")[0] == 404
+        assert call("DELETE", "/observations/1?expected_project=p")[0] == 200
+        assert call("POST", "/observations", {"title": "T", "content": "C", "project": "p", "org": "acme"})[0] == 201
+        assert box.rows("select org from observations where title = 'T'") == [("acme",)]
+        assert call("GET", "/context?project=p&max_bytes=100")[1]["context"].endswith("[truncated]\n")
+        assert call("GET", "/doctor?check=sqlite_lock_contention")[1]["summary"]["total"] == 1
+        assert call("POST", "/conflicts/scan", {"project": "p"})[1]["inspected"] == 1 and call("POST", "/conflicts/scan", {})[0] == 400
 
 
 @test

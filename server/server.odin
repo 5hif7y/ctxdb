@@ -302,8 +302,14 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 	case strings.has_prefix(path, "/observations/") && req.method == "DELETE":
 		id := parse_id(path[14:])
 		hard := query_string(req, "hard") == "true"
-		if err := store.DeleteObservation(s, id, hard); err != "" {
-			return json_error(404, err)
+		err: string
+		if expected, asserted := req.query["expected_project"]; asserted {
+			err = store.DeleteObservationForProject(s, id, expected, hard)
+		} else {
+			err = store.DeleteObservation(s, id, hard)
+		}
+		if err != "" {
+			return json_error(ownership_status(err, 500), err)
 		}
 		return json_ok(struct{ deleted: bool `json:"deleted"` }{deleted = true})
 	case path == "/search" && req.method == "GET":
@@ -547,6 +553,7 @@ handle_add_observation :: proc(s: ^store.STORE, req: Request, default_project: s
 		scope:        string `json:"scope"`,
 		topic_key:    string `json:"topic_key"`,
 		operation_id: string `json:"operation_id"`,
+		org:          string `json:"org"`,
 	}
 	if err := json.unmarshal_string(req.body, &body); err != nil {
 		return json_error(400, "invalid JSON body")
@@ -582,7 +589,7 @@ handle_add_observation :: proc(s: ^store.STORE, req: Request, default_project: s
 	result, err := store.AddObservation(s, store.AddObservationParams{
 		session_id = session_id, type = typ, title = body.title, content = body.content,
 		project = project_name, scope = body.scope, topic_key = body.topic_key,
-		operation_id = body.operation_id,
+		operation_id = body.operation_id, org = body.org,
 	})
 	if err != "" {
 		return json_error(400, err)
@@ -593,38 +600,57 @@ handle_add_observation :: proc(s: ^store.STORE, req: Request, default_project: s
 	}{id = result.id, status = "saved"})
 }
 
+// Only the fields the body has change, an empty string included; ?expected_project= asserts the owner, as in engram.
 handle_update_observation :: proc(s: ^store.STORE, req: Request, id_text: string) -> Response {
 	body: struct {
-		title:     string `json:"title"`,
-		content:   string `json:"content"`,
-		find:      string `json:"find"`,
-		replace:   string `json:"replace"`,
-		type:      string `json:"type"`,
-		scope:     string `json:"scope"`,
-		topic_key: string `json:"topic_key"`,
+		title:     Maybe(string) `json:"title"`,
+		content:   Maybe(string) `json:"content"`,
+		find:      Maybe(string) `json:"find"`,
+		replace:   Maybe(string) `json:"replace"`,
+		type:      Maybe(string) `json:"type"`,
+		scope:     Maybe(string) `json:"scope"`,
+		topic_key: Maybe(string) `json:"topic_key"`,
 	}
 	if err := json.unmarshal_string(req.body, &body); err != nil {
 		return json_error(400, "invalid JSON body")
 	}
-	params: store.UpdateObservationParams
-	if body.title != "" { params.title = body.title }
-	if body.content != "" { params.content = body.content }
-	if body.find != "" { params.find = body.find }
-	if body.replace != "" { params.replace = body.replace }
-	if body.type != "" { params.type = body.type }
-	if body.scope != "" { params.scope = body.scope }
-	if body.topic_key != "" { params.topic_key = body.topic_key }
-	obs, err := store.UpdateObservation(s, parse_id(id_text), params)
+	params := store.UpdateObservationParams{
+		title = body.title, content = body.content, find = body.find, replace = body.replace,
+		type = body.type, scope = body.scope, topic_key = body.topic_key,
+	}
+	obs: store.Observation
+	err: string
+	if expected, asserted := req.query["expected_project"]; asserted {
+		obs, err = store.UpdateObservationForProject(s, parse_id(id_text), expected, params)
+	} else {
+		obs, err = store.UpdateObservation(s, parse_id(id_text), params)
+	}
 	if err != "" {
-		return json_error(400, err)
+		return json_error(ownership_status(err, 400), err)
 	}
 	return json_ok(obs)
+}
+
+// 404 for what is not there, 409 for what is someone else's, and the given status for the rest.
+ownership_status :: proc(err: string, otherwise: int) -> int {
+	switch err {
+	case store.ERR_OBSERVATION_NOT_FOUND:
+		return 404
+	case store.ERR_OBSERVATION_PROJECT_MISMATCH:
+		return 409
+	case store.ERR_EXPECTED_PROJECT_REQUIRED:
+		return 400
+	}
+	return otherwise
 }
 
 handle_search :: proc(s: ^store.STORE, req: Request, default_project: string) -> Response {
 	query := query_string(req, "q")
 	if query == "" {
 		query = query_string(req, "query")
+	}
+	if strings.trim_space(query) == "" {
+		return json_error(400, "q parameter is required")
 	}
 	project_name := query_string(req, "project")
 	if project_name == "" && query_string(req, "all_projects") != "true" {
@@ -732,16 +758,17 @@ handle_judge :: proc(s: ^store.STORE, req: Request) -> Response {
 		relation:    string  `json:"relation"`,
 		reason:      string  `json:"reason"`,
 		evidence:    string  `json:"evidence"`,
-		confidence:  f64     `json:"confidence"`,
+		confidence:  Maybe(f64) `json:"confidence"`,
 		session_id:  string  `json:"session_id"`,
 	}
 	if err := json.unmarshal_string(req.body, &body); err != nil {
 		return json_error(400, "invalid JSON body")
 	}
+	confidence, given := body.confidence.?
 	params := store.Judge_Relation_Params{
 		judgment_id = body.judgment_id, relation = body.relation,
-		reason = body.reason, evidence = body.evidence, confidence = body.confidence,
-		has_confidence = body.confidence != 0,
+		reason = body.reason, evidence = body.evidence, confidence = confidence,
+		has_confidence = given,
 		marked_by_actor = "agent", marked_by_kind = "agent", session_id = body.session_id,
 	}
 	rel, err := store.JudgeRelation(s, params)
