@@ -554,7 +554,7 @@ DeleteObservationForProject :: proc(s: ^STORE, id: i64, expected: string, hard: 
 
 @(private)
 delete_observation :: proc(s: ^STORE, id: i64, hard: bool, expected: Maybe(string)) -> string {
-	_, gerr := GetObservationIncludingDeleted(s, id)
+	obs, gerr := GetObservationIncludingDeleted(s, id)
 	if gerr != "" {
 		return gerr
 	}
@@ -570,6 +570,12 @@ delete_observation :: proc(s: ^STORE, id: i64, hard: bool, expected: Maybe(strin
 	sql := "UPDATE observations SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL"
 	if hard {
 		sql = "DELETE FROM observations WHERE id = ?"
+	}
+	if hard {
+		if terr := bury(s, "observation", obs.sync_id, obs.session_id, obs.project); terr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return terr
+		}
 	}
 	stmt, err := sqlite.prepare(s.db, sql)
 	if err != "" {

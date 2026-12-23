@@ -74,36 +74,57 @@ run_import :: proc(args: []string) {
 	fmt.printf("  Relations:    %d\n", result.relations_imported)
 }
 
-SYNC_USAGE :: "sync [--import|--status] [--project NAME|--all] [--dir .engram] [--json]"
+SYNC_USAGE :: "sync [--project NAME|--all] [--include-prompts] [--dir .engram] [--json]\n       ctxdb sync --import|--status [--dir .engram] [--json]"
 
 run_sync :: proc(args: []string) {
-	a := parse_args(SYNC_USAGE, args, {"--project", "--dir"}, {"--import", "--status", "--all", "--json"})
-	if has_flag(a, "--import") && has_flag(a, "--status") {
+	a := parse_args(SYNC_USAGE, args, {"--project", "--dir"}, {"--import", "--status", "--all", "--include-prompts", "--json"})
+	importing, asking := has_flag(a, "--import"), has_flag(a, "--status")
+	if importing && asking {
 		usage_error(a, "--import and --status cannot be used together")
+	}
+	for name in ([]string{"--project", "--all", "--include-prompts"}) {
+		if (importing || asking) && has_flag(a, name) {
+			usage_error(a, cat(name, " is only for exporting"))
+		}
 	}
 	dir := flag(a, "--dir", ".engram")
 	as_json := has_flag(a, "--json")
+	options := sync.Export_Options{include_prompts = has_flag(a, "--include-prompts")}
+	if has_flag(a, "--all") && has_flag(a, "--project") {
+		usage_error(a, "--all and --project cannot be used together")
+	}
+	if !importing && !asking && !has_flag(a, "--all") {
+		options.project = write_project(flag(a, "--project"))
+	}
 	s := open_store()
 	defer store.Close(s)
 	switch {
-	case has_flag(a, "--import"):
-		result, err := sync.Import(s, dir)
+	case importing:
+		r, err := sync.Import(s, dir)
 		if err != "" {
 			fail(err)
 		}
 		if as_json {
-			print_json(result)
+			print_json(r)
 			return
 		}
-		if result.chunks_imported == 0 {
+		if r.chunks_imported == 0 {
 			fmt.println("No new chunks to import.")
-			return
+		} else {
+			fmt.printf("Imported %d new chunk(s) from %s\n", r.chunks_imported, dir)
+			fmt.printf("  Sessions:     %d\n", r.sessions)
+			fmt.printf("  Observations: %d\n", r.observations)
+			fmt.printf("  Prompts:      %d\n", r.prompts)
+			fmt.printf("  Relations:    %d\n", r.relations)
+			fmt.printf("  Deletions:    %d\n", r.deletions)
 		}
-		fmt.printf("Imported %d new chunk(s) from %s\n", result.chunks_imported, dir)
-		fmt.printf("  Sessions:     %d\n", result.sessions)
-		fmt.printf("  Observations: %d\n", result.observations)
-		fmt.printf("  Prompts:      %d\n", result.prompts)
-	case has_flag(a, "--status"):
+		if r.chunks_missing > 0 {
+			fmt.printf("  WARNING: %d chunk(s) of the manifest are not in %s; pull them and import again.\n", r.chunks_missing, dir)
+		}
+		if r.relations_skipped > 0 {
+			fmt.printf("  WARNING: %d relation(s) are about observations that did not come.\n", r.relations_skipped)
+		}
+	case asking:
 		status, err := sync.GetStatus(s, dir)
 		if err != "" {
 			fail(err)
@@ -117,28 +138,24 @@ run_sync :: proc(args: []string) {
 		fmt.printf("  Remote chunks:   %d\n", status.manifest_chunks)
 		fmt.printf("  Pending import:  %d\n", status.pending)
 	case:
-		project_name := ""
-		if has_flag(a, "--all") {
-			project_name = read_project(s, flag(a, "--project"), true)
-		} else {
-			project_name = write_project(flag(a, "--project"))
-		}
-		result, err := sync.Export(s, dir, project_name)
+		r, err := sync.Export(s, dir, options)
 		if err != "" {
 			fail(err)
 		}
 		if as_json {
-			print_json(result)
+			print_json(r)
 			return
 		}
-		if result.empty {
+		if r.empty {
 			fmt.println("Nothing new to sync — all memories already exported.")
 			return
 		}
-		fmt.printf("Created chunk %s\n", result.chunk_id)
-		fmt.printf("  Sessions:     %d\n", result.sessions)
-		fmt.printf("  Observations: %d\n", result.observations)
-		fmt.printf("  Prompts:      %d\n", result.prompts)
+		fmt.printf("Created chunk %s\n", r.chunk_id)
+		fmt.printf("  Sessions:     %d\n", r.sessions)
+		fmt.printf("  Observations: %d\n", r.observations)
+		fmt.printf("  Prompts:      %d%s\n", r.prompts, "" if options.include_prompts else " (--include-prompts shares them)")
+		fmt.printf("  Relations:    %d\n", r.relations)
+		fmt.printf("  Deletions:    %d\n", r.deletions)
 		fmt.printf("\nReview %s before sharing it: what is committed stays in Git's history.\n", dir)
 	}
 }
@@ -198,7 +215,18 @@ run_obsidian_export :: proc(args: []string) {
 	if err != "" {
 		fail(err)
 	}
-	print_json(result)
+	if has_flag(a, "--json") {
+		print_json(result)
+		return
+	}
+	fmt.printf("Obsidian export complete: %s\n", result.root)
+	fmt.printf("  Created: %d\n  Updated: %d\n  Deleted: %d\n  Skipped: %d\n  Hubs:    %d\n", result.created, result.updated, result.deleted, result.skipped, result.hubs)
+	for e in result.errors {
+		fmt.eprintfln("  - %s", e)
+	}
+	if len(result.errors) > 0 {
+		os.exit(1)
+	}
 }
 
 parse_interval :: proc(text: string) -> (time.Duration, bool) {

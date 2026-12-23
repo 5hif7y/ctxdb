@@ -894,6 +894,176 @@ def semantic_scan(box: Box):
         ("conflicts_with", "judged", "fake-model")] * 2 + [("not_conflict", "judged", "fake-model")]
 
 
+# ─── Git sync ───────────────────────────────────────────────────────────────
+
+def another(box: Box, name: str) -> Box:
+    """Another person's store and copy of the repository."""
+    other = Box.__new__(Box)
+    other.base, other.data, other.cwd = box.base, box.base / f"{name}-data", box.base / f"{name}-work"
+    other.data.mkdir()
+    other.cwd.mkdir()
+    return other
+
+
+def pull(source: Box, target: Box) -> None:
+    shutil.copytree(source.cwd / ".engram", target.cwd / ".engram", dirs_exist_ok=True)
+
+
+def chunk(box: Box, index: int = -1) -> dict:
+    import gzip
+    manifest = json.loads((box.cwd / ".engram" / "manifest.json").read_text())
+    return json.loads(gzip.decompress((box.cwd / ".engram" / "chunks" / f"{manifest['chunks'][index]['id']}.jsonl.gz").read_bytes()))
+
+
+@test
+def sync_incremental(box: Box):
+    a, b = box, another(box, "b")
+    a.run("save", "First", "one " * 2000, "--project", "p", "--type", "decision")
+    a.run("save", "Second", "two", "--project", "p")
+    a.run("save", "Mine", "a personal thing", "--project", "p", "--scope", "personal")
+    a.run("save", "Elsewhere", "of q", "--project", "q")
+    a.mcp(("mem_save_prompt", {"content": "what I typed", "project": "p"}))
+    done = a.json("sync", "--project", "p", "--json")
+    assert (done["observations"], done["prompts"], done["sessions"]) == (2, 0, 1), done
+    out = chunk(a)
+    assert [o["title"] for o in out["observations"]] == ["First", "Second"], "neither personal memories nor another project's"
+    files = list((a.cwd / ".engram" / "chunks").iterdir())
+    assert len(files) == 1 and files[0].stat().st_size < 1500, "the chunk is compressed"
+    assert files[0].name.split(".")[0] == hashlib.sha256(__import__("gzip").decompress(files[0].read_bytes())).hexdigest()[:8]
+    # Nothing new, nothing written; then only what is new.
+    assert a.json("sync", "--project", "p", "--json")["empty"] and "Nothing new to sync" in a.run("sync", "--project", "p")
+    a.run("save", "Third", "three", "--project", "p")
+    assert a.json("sync", "--project", "p", "--json")["observations"] == 1
+    assert [o["title"] for o in chunk(a)["observations"]] == ["Third"] and chunk(a)["sessions"] == [], chunk(a)
+    assert a.json("sync", "--project", "p", "--include-prompts", "--json")["prompts"] == 1
+
+    pull(a, b)
+    assert b.json("sync", "--status", "--json")["pending_import"] == 3
+    got = b.json("sync", "--import", "--json")
+    assert (got["chunks_imported"], got["observations"], got["prompts"], got["sessions"]) == (3, 3, 1, 1), got
+    assert "No new chunks" in b.run("sync", "--import")
+    # What came from a chunk is not news for the next one.
+    assert b.json("sync", "--project", "p", "--json")["empty"]
+
+    # The newer version of a memory wins, whoever imports it; a pin is each one's own.
+    b.text("mem_pin", {"id": 2})
+    b.text("mem_update", {"id": 1, "expected_project": "p", "content": "one, corrected by b"})
+    b.run("sync", "--project", "p")
+    a.text("mem_update", {"id": 2, "expected_project": "p", "content": "two, corrected by a"})
+    a.run("sync", "--project", "p")
+    merge_manifests(a, b)
+    a.run("sync", "--import")
+    b.run("sync", "--import")
+    for who in (a, b):
+        assert who.rows("select content from observations where title in ('First', 'Second') order by title") == [("one, corrected by b",), ("two, corrected by a",)]
+    assert b.rows("select pinned from observations where title = 'Second'") == [(1,)] and a.rows("select max(pinned) from observations") == [(0,)]
+
+
+def merge_manifests(a: Box, b: Box) -> None:
+    """What git does when two people have each added a chunk."""
+    entries: dict[str, dict] = {}
+    for who in (a, b):
+        for entry in json.loads((who.cwd / ".engram" / "manifest.json").read_text())["chunks"]:
+            entries.setdefault(entry["id"], entry)
+    for source, target in ((a, b), (b, a)):
+        for file in (source.cwd / ".engram" / "chunks").iterdir():
+            shutil.copy(file, target.cwd / ".engram" / "chunks" / file.name)
+    merged = json.dumps({"version": 2, "chunks": sorted(entries.values(), key=lambda e: e["created_at"])})
+    for who in (a, b):
+        (who.cwd / ".engram" / "manifest.json").write_text(merged)
+
+
+@test
+def sync_mutations(box: Box):
+    a, b = box, another(box, "b")
+    for title in ("Keep", "Soft", "Hard", "Edited"):
+        a.run("save", title, f"text of {title}", "--project", "p", "--type", "decision")
+    a.run("session", "start", "s1", "--project", "p")
+    a.run("conflicts", "compare", "1", "4", "supersedes", "0")
+    a.mcp(("mem_save_prompt", {"content": "to delete", "project": "p"}))
+    first = a.json("sync", "--project", "p", "--include-prompts", "--json")
+    assert (first["relations"], first["deletions"]) == (1, 0), first
+    pull(a, b)
+    assert b.json("sync", "--import", "--json")["relations"] == 1
+    assert b.rows("select relation, confidence from memory_relations") == [("supersedes", 0.0)]
+
+    # Deletions, a verdict changed, a session ended and a review date taken away reach the other store.
+    a.run("delete", "2")
+    a.run("delete", "3", "--hard")
+    a.run("delete", "4", "--hard")
+    a.run("delete", "prompt", "1")
+    a.run("session", "end", "s1", "all done")
+    a.run("save", "Never shared", "x", "--project", "p")
+    a.run("delete", "5", "--hard")
+    with a.db() as conn:
+        conn.execute("update observations set type = 'manual' where id = 1")
+    a.text("mem_review", {"action": "mark_reviewed", "observation_id": 1})
+    b.text("mem_update", {"id": 4, "expected_project": "p", "content": "still useful to b"})
+    with b.db() as conn:
+        conn.execute("update observations set updated_at = '2099-01-01 00:00:00' where id = 4")
+    second = a.json("sync", "--project", "p", "--json")
+    assert second["deletions"] == 3 and second["sessions"] == 1, second
+    mutations = {(m["entity"], m["op"]) for m in chunk(a)["mutations"]}
+    assert mutations == {("observation", "delete"), ("prompt", "delete"), ("observation", "upsert")}, mutations
+    assert len(chunk(a)["review_clears"]) == 1 and "Never shared" not in json.dumps(chunk(a)), chunk(a)
+    pull(a, b)
+    got = b.json("sync", "--import", "--json")
+    assert got["deletions"] == 3, got
+    assert b.rows("select title, deleted_at is not null, review_after is null from observations order by id") == [("Keep", 0, 1), ("Soft", 1, 0), ("Edited", 0, 0)]
+    assert b.rows("select count(*) from user_prompts") == [(0,)] and b.rows("select ended_at is not null, summary from sessions where id = 's1'") == [(1, "all done")]
+    # Nothing of it comes back as news, except the one b kept, which returns to a.
+    assert a.json("sync", "--project", "p", "--json")["empty"]
+    assert b.json("sync", "--project", "p", "--json")["observations"] == 1
+    pull(b, a)
+    a.run("sync", "--import")
+    assert a.rows("select content from observations where title = 'Edited'") == [("still useful to b",)]
+
+
+@test
+def sync_engram_chunk(box: Box):
+    # A chunk as engram's Go writes it: null arrays, payloads as strings, some encoded twice, no ownership (v1).
+    import gzip
+    row = {"id": 9, "sync_id": "obs-e1", "session_id": "gone-session", "type": "decision", "title": "From engram", "content": "ñandú", "project": "p",
+           "scope": "project", "revision_count": 2, "duplicate_count": 1, "created_at": "2026-01-02 03:04:05", "updated_at": "2026-01-02 03:04:05.000000001"}
+    relation = {"sync_id": "rel-1", "source_id": "obs-e1", "target_id": "obs-e2", "relation": "related", "judgment_status": "judged", "project": "p",
+                "created_at": "2026-01-02 03:04:05", "updated_at": "2026-01-02 03:04:05"}
+    def mutation(entity, key, op, payload, twice=False):
+        text = json.dumps(payload)
+        return {"seq": 0, "target_key": "", "entity": entity, "entity_key": key, "op": op, "payload": json.dumps(text) if twice else text, "source": "", "project": "p",
+                "occurred_at": "2026-01-02 03:04:05", "disposition": ""}
+    chunks = [
+        {"sessions": None, "observations": [row], "prompts": None, "mutations": [mutation("relation", "rel-1", "upsert", relation), mutation("relation", "rel-2", "upsert", relation | {"sync_id": "rel-2", "target_id": "obs-nowhere"})]},
+        {"sessions": [{"id": "s2", "project": "p", "directory": "/x", "started_at": "2026-01-02 03:04:05"}], "observations": None, "prompts": None,
+         "mutations": [mutation("observation", "obs-e2", "upsert", row | {"sync_id": "obs-e2", "title": "By mutation", "session_id": "s2"}, twice=True), mutation("somewhere-else", "x", "upsert", {})]},
+    ]
+    folder = box.cwd / ".engram" / "chunks"
+    folder.mkdir(parents=True)
+    entries = []
+    for i, body in enumerate(chunks):
+        raw = json.dumps(body).encode()
+        name = hashlib.sha256(raw).hexdigest()[:8]
+        (folder / f"{name}.jsonl.gz").write_bytes(gzip.compress(raw))
+        entries.append({"id": name, "created_by": "go", "created_at": f"2026-01-0{i + 1}T00:00:00Z", "sessions": 0, "memories": 1, "prompts": 0})
+    lost = {**entries[0], "id": "deadbeef"}
+    manifest = box.cwd / ".engram" / "manifest.json"
+    manifest.write_text(json.dumps({"version": 1, "chunks": entries + [lost]}))
+    got = box.json("sync", "--import", "--json")
+    assert got == {"chunks_imported": 2, "chunks_missing": 1, "sessions": 1, "observations": 2, "prompts": 0, "relations": 1, "deletions": 0, "relations_skipped": 1}, got
+    assert box.rows("select title, content, review_after from observations order by id") == [
+        ("From engram", "ñandú", "2026-07-02 03:04:05"), ("By mutation", "ñandú", "2026-07-02 03:04:05")]
+    assert box.rows("select id, project, ownership_mode, directory from sessions order by id") == [("gone-session", "p", "shared", "(recovered-missing-session)"), ("s2", "p", "shared", "/x")]
+    assert box.rows("pragma foreign_key_check") == []
+    assert box.json("sync", "--status", "--json")["pending_import"] == 1
+    # Exporting on top of it raises the manifest to the version that has ownership.
+    box.run("save", "Local", "new", "--project", "p")
+    assert box.json("sync", "--project", "p", "--json")["observations"] == 1 and json.loads(manifest.read_text())["version"] == 2
+    # A chunk that cannot be read stops the import before anything of it is written, and an id is not a path.
+    (folder / "deadbeef.jsonl.gz").write_bytes(b"not gzip")
+    assert "chunk deadbeef" in box.fails("sync", "--import")
+    manifest.write_text(json.dumps({"version": 2, "chunks": [{**lost, "id": "../../secret"}]}))
+    assert "invalid chunk id" in box.fails("sync", "--import")
+
+
 def main() -> int:
     global BINARY
     parser = argparse.ArgumentParser()

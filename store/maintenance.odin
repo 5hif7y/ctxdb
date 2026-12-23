@@ -43,6 +43,7 @@ DeleteSession :: proc(s: ^STORE, id: string) -> string {
 	}
 	_ = sqlite.bind_text(&stmt, 1, id)
 	has, serr := sqlite.step(&stmt)
+	owner := sqlite.column_text(&stmt, 0) if has else ""
 	sqlite.finalize(&stmt)
 	if serr != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
@@ -64,6 +65,10 @@ DeleteSession :: proc(s: ^STORE, id: string) -> string {
 	if prompt_err := exec_param(s.db, "DELETE FROM user_prompts WHERE session_id = ?", id); prompt_err != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
 		return prompt_err
+	}
+	if terr := bury(s, "session", id, "", owner); terr != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return terr
 	}
 	if del_err := exec_param(s.db, "DELETE FROM sessions WHERE id = ?", id); del_err != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
@@ -145,6 +150,10 @@ DeleteProject :: proc(s: ^STORE, project_arg: string, hard: bool) -> (Delete_Pro
 		return result, "project not found"
 	}
 	if hard {
+		if _, terr := query(s, BURY_PROJECT_OBSERVATIONS, project_name, Now()); terr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return result, terr
+		}
 		result.observations_deleted = exec_changes(s.db, "DELETE FROM observations WHERE project = ?", project_name)
 	} else {
 		result.observations_deleted = exec_changes(s.db, `
@@ -421,3 +430,25 @@ RecordSyncedChunk :: proc(s: ^STORE, target_key, chunk_id: string) -> string {
 	_, serr := sqlite.step(&stmt)
 	return serr
 }
+
+// ─── Tombstones ─────────────────────────────────────────────────────────────
+// What is deleted for good leaves its sync id behind, as in engram, so that git sync can delete it elsewhere too.
+
+// bury records the tombstone of an observation or a session, inside the caller's transaction.
+bury :: proc(s: ^STORE, entity, key, session_id, project_name: string) -> string {
+	if strings.trim_space(key) == "" {
+		return ""
+	}
+	_, err := query(s, `
+		INSERT INTO sync_delete_tombstones (entity, entity_key, session_id, project, deleted_at, hard_delete, active)
+		VALUES (?, ?, NULLIF(?, ''), ?, ?, 1, 1)
+		ON CONFLICT(entity, entity_key) DO UPDATE SET session_id = excluded.session_id, project = excluded.project,
+			deleted_at = excluded.deleted_at, hard_delete = 1, active = 1`, entity, key, session_id, project_name, Now())
+	return err
+}
+
+@(private = "file")
+BURY_PROJECT_OBSERVATIONS :: `
+	INSERT INTO sync_delete_tombstones (entity, entity_key, session_id, project, deleted_at, hard_delete, active)
+	SELECT 'observation', sync_id, session_id, ?1, ?2, 1, 1 FROM observations WHERE project = ?1 AND ifnull(sync_id, '') <> ''
+	ON CONFLICT(entity, entity_key) DO UPDATE SET deleted_at = excluded.deleted_at, hard_delete = 1, active = 1`

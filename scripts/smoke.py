@@ -537,7 +537,8 @@ def main() -> int:
             old_file.unlink()
             old_file.mkdir()
             (old_file / "blocker.txt").write_text("not a note")
-            run(binary, data_dir, "obsidian-export", "--vault", str(retire_vault), "--all")
+            # A note that could not be removed is reported, and the exit code says so, as engram's does.
+            run(binary, data_dir, "obsidian-export", "--vault", str(retire_vault), "--all", check=False)
             state = json.loads(state_path.read_text())
             assert state["pending_retirements"][obs_key] == [old_rel], state.get("pending_retirements")
             assert state["files"][obs_key] != old_rel

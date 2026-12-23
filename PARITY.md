@@ -112,7 +112,7 @@ the same store, fixed where they are wrong, not extended to engram's wire shapes
 | 8 | Fingerprints | [x] consolidation v2, replay over the project as requested | |
 | 9 | Windows CLI | [x] `init` by the directory's real name, the port given over `ENGRAM_PORT`, unknown arguments rejected, SQLite's temporary files under the store, the home fallback, exit 1 without arguments; a relative `ENGRAM_DATA_DIR` stays an error, as in engram today | |
 | 10 | Conflict scan | [x] cursor, since, all, concurrency, timeout, confirmation | `conflicts deferred`, `conflicts prune` |
-| 11 | Local git sync | [ ] incremental chunks, ownership, mutations, review clears | |
+| 11 | Local git sync | [x] incremental chunks, ownership, mutations, review clears | |
 | 12 | Local lifecycle | [x] `projects merge` explicit, `consolidate`, `prune --paths-only`, `rescue-ownership` | hooks, daemon verbs, managed runtime, MCP profiles, `test`, `protocol-mode`, `instance-id`, `projects alias` |
 | 13 | Small fixes | [ ] HTTP bugs, passive capture, prompt limit, timestamps, text output, TUI, relation export | HTTP response shapes and the remaining routes |
 
