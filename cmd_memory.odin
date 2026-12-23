@@ -187,8 +187,8 @@ run_get :: proc(args: []string) {
 	for v in page.history {
 		fmt.printf("\nv%d, until %s: %s\n%s\n", v.version, util.FormatLocal(v.created_at), v.title, v.content)
 	}
-	if page.history_truncated {
-		fmt.printf("\nOlder ones: ctxdb get %d --history --cursor %d\n", id, page.history_cursor)
+	if older, more := page.history_cursor.?; more {
+		fmt.printf("\nOlder ones: ctxdb get %d --history --cursor %d\n", id, older)
 	}
 }
 

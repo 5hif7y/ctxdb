@@ -11,9 +11,10 @@ import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
+import "../conflicts"
 import "../diagnostic"
-import "../llm"
 import "../project"
 import "../store"
 import "../util"
@@ -433,7 +434,7 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		}
 		return json_ok(result)
 	case path == "/conflicts" && req.method == "GET":
-		items, err := store.ListRelations(s, query_string(req, "project"), query_string(req, "status"), query_int(req, "limit", 0))
+		items, _, err := store.ListRelations(s, {project = query_string(req, "project"), status = query_string(req, "status"), limit = query_int(req, "limit", 0)})
 		if err != "" {
 			return json_error(500, err)
 		}
@@ -463,12 +464,31 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 			semantic:    bool   `json:"semantic"`,
 			runner:      string `json:"runner"`,
 			max_semantic: int   `json:"max_semantic"`,
+			since:       string `json:"since"`,
+			cursor:      i64    `json:"cursor"`,
+			concurrency: int    `json:"concurrency"`,
+			timeout:     int    `json:"timeout_per_call_seconds"`,
+			all:         bool   `json:"all_projects"`,
 		}
-		_ = json.unmarshal_string(req.body, &body)
-		if body.semantic {
-			return handle_semantic_scan(s, body.project, body.limit, body.apply, body.runner, body.max_semantic)
+		if err := json.unmarshal_string(req.body, &body); err != nil {
+			return json_error(400, "invalid JSON body")
 		}
-		result, err := store.ScanProject(s, store.Scan_Options{project = body.project, limit = body.limit, apply = body.apply, max_insert = body.max_insert})
+		if body.project == "" && !body.all {
+			return json_error(400, store.ERR_PROJECT_REQUIRED)
+		}
+		result, err := conflicts.Scan(s, {
+			project = body.project,
+			since = body.since,
+			limit = body.limit,
+			cursor = body.cursor,
+			apply = body.apply,
+			max_insert = body.max_insert,
+			semantic = body.semantic,
+			runner = body.runner,
+			max_semantic = body.max_semantic,
+			concurrency = body.concurrency,
+			timeout = time.Duration(body.timeout) * time.Second,
+		})
 		if err != "" {
 			return json_error(400, err)
 		}
@@ -704,68 +724,6 @@ handle_add_prompt :: proc(s: ^store.STORE, req: Request, default_project: string
 		return json_error(400, err)
 	}
 	return json_created(struct{ id: i64 `json:"id"` }{id = id})
-}
-
-handle_semantic_scan :: proc(s: ^store.STORE, project_name: string, limit: int, apply: bool, runner: string, max_semantic: int) -> Response {
-	pairs, err := store.FindCandidatePairs(s, project_name, limit, 3)
-	if err != "" {
-		return json_error(400, err)
-	}
-	defer delete(pairs)
-	if max_semantic > 0 && len(pairs) > max_semantic {
-		pairs = pairs[:max_semantic]
-	}
-	Semantic_Item :: struct {
-		source_id:  i64    `json:"source_id"`,
-		target_id:  i64    `json:"target_id"`,
-		relation:   string `json:"relation"`,
-		confidence: f64    `json:"confidence"`,
-		reasoning:  string `json:"reasoning"`,
-		model:      string `json:"model"`,
-		applied:    bool   `json:"applied"`,
-		error:      string `json:"error,omitempty"`,
-	}
-	results := make([dynamic]Semantic_Item, 0, len(pairs))
-	defer delete(results)
-	judged := 0
-	for pair in pairs {
-		prompt := llm.BuildPrompt(
-			pair.source_sync_id, pair.source_title, pair.source_content,
-			pair.target_sync_id, pair.target_title, pair.target_content,
-		)
-		verdict, verr := llm.Compare(prompt, runner)
-		item := Semantic_Item{source_id = pair.source_id, target_id = pair.target_id}
-		if verr != "" {
-			item.error = verr
-			append(&results, item)
-			continue
-		}
-		item.relation = verdict.relation
-		item.confidence = verdict.confidence
-		item.reasoning = verdict.reasoning
-		item.model = verdict.model
-		if apply {
-			_, jerr := store.JudgeBySemantic(s, store.Judge_By_Semantic_Params{
-				source_id = pair.source_sync_id, target_id = pair.target_sync_id,
-				relation = verdict.relation, confidence = verdict.confidence,
-				reasoning = verdict.reasoning, model = verdict.model,
-			})
-			if jerr != "" {
-				item.error = jerr
-			} else {
-				item.applied = true
-				judged += 1
-			}
-		}
-		append(&results, item)
-	}
-	return json_ok(struct {
-		project:          string          `json:"project"`,
-		dry_run:          bool            `json:"dry_run"`,
-		candidates_found: int             `json:"candidates_found"`,
-		judged:           int             `json:"judged"`,
-		results:          []Semantic_Item `json:"results"`,
-	}{project = project_name, dry_run = !apply, candidates_found = len(pairs), judged = judged, results = results[:]})
 }
 
 handle_judge :: proc(s: ^store.STORE, req: Request) -> Response {

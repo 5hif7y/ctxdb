@@ -752,6 +752,148 @@ def doctor_repair(box: Box):
     box.fails("doctor", "repair", "--check", "orphaned_pending_relations", "--plan", "--apply")
 
 
+# ─── Conflicts ──────────────────────────────────────────────────────────────
+
+def fill(box: Box, rows: list[tuple]) -> None:
+    """Observations of project p, (title, content, scope, created_at), straight into the store."""
+    box.run("save", "Seed", "nothing alike", "--project", "p")
+    with box.db() as conn:
+        conn.executemany("insert into observations(sync_id, session_id, type, title, content, project, scope, created_at) values (?, 'manual-save-p', 'decision', ?, ?, 'p', ?, ?)",
+                         [(f"obs-{i:04}", *row) for i, row in enumerate(rows, 2)])
+
+
+@test
+def conflict_scan(box: Box):
+    now = "2026-05-05 00:00:00"
+    fill(box, [(f"alpha{i // 2:03} storage", "x", "project", "2020-01-01 00:00:00" if i < 100 else now) for i in range(130)]
+         + [("omega engine rewrite", "a", "project", now), ("omega engine", "b", "personal", now)])
+    # Pages: each looks at up to 100 and says where the next one starts.
+    first = box.json("conflicts", "scan", "--project", "p", "--json")
+    assert first["inspected"] == 100 and first["next_cursor"] == 100 and first["dry_run"] and first["inserted"] == 0, {k: v for k, v in first.items() if k != "results"}
+    second = box.json("conflicts", "scan", "--project", "p", "--cursor", "100", "--json")
+    assert second["inspected"] == 33 and "next_cursor" not in second, second
+    assert box.rows("select count(*) from memory_relations") == [(0,)]
+    recent = box.json("conflicts", "scan", "--project", "p", "--since", "2026-01-01", "--json")
+    assert recent["inspected"] == 33, recent
+    # The pair that shares both words comes first, whatever shares only one.
+    box.run("conflicts", "scan", "--project", "p", "--limit", "3", "--max-insert", "1", "--apply")
+    source, target = box.rows("select source_id, target_id from memory_relations")[0]
+    assert (source, target) == ("obs-0002", "obs-0003"), (source, target)
+    capped = box.json("conflicts", "scan", "--project", "p", "--limit", "3", "--max-insert", "2", "--apply", "--json")
+    assert capped["capped"] and capped["inserted"] == 2 and capped["already_related"] == 1 and "next_cursor" not in capped, capped
+    assert "WARNING: --max-insert 2 was reached" in box.run("conflicts", "scan", "--project", "p", "--max-insert", "2", "--apply")
+    # Another scope is another subject, and a judged pair is done with.
+    omega = box.json("conflicts", "scan", "--project", "p", "--cursor", "131", "--json")
+    assert omega["inspected"] == 2 and omega["candidates_found"] == 0, omega
+    assert "--limit must be between" in box.fails("conflicts", "scan", "--project", "p", "--limit", "101")
+    box.fails("conflicts", "scan", "--project", "p", "--dry-run", "--apply")
+    box.run("save", "alpha000 storage", "in q", "--project", "q")
+    everywhere = box.json("conflicts", "scan", "--all", "--cursor", "133", "--json")
+    assert everywhere["inspected"] == 1 and everywhere["candidates_found"] == 0, everywhere
+
+
+@test
+def conflict_reports(box: Box):
+    fill(box, [("One", "x", "project", "2020-01-01 00:00:00"), ("Two", "x", "project", "2020-01-01 00:00:00"), ("Three", "x", "project", "2020-01-01 00:00:00")])
+    box.run("save", "Foreign", "y", "--project", "q")
+    foreign, = box.rows("select sync_id from observations where title = 'Foreign'")[0]
+    with box.db() as conn:
+        conn.executemany("insert into memory_relations(sync_id, source_id, target_id, created_at) values (?, ?, ?, ?)", [
+            ("rel-a", "obs-0002", "obs-0003", "2026-01-01 00:00:00"), ("rel-b", "obs-0002", "obs-0004", "2026-02-01T00:00:00Z"), ("rel-c", "obs-0002", foreign, "2026-03-01 00:00:00")])
+    # A pending pair of two projects can never be judged: listed no more than one judged not to be a conflict.
+    assert [r["sync_id"] for r in box.json("conflicts", "list", "--project", "p", "--json")] == ["rel-b", "rel-a"]
+    assert [r["sync_id"] for r in box.json("conflicts", "list", "--all", "--since", "2026-01-15T00:00:00Z", "--json")] == ["rel-b"]
+    box.run("conflicts", "judge", "1", "not_conflict", "--confidence", "0")
+    assert [r["sync_id"] for r in box.json("conflicts", "list", "--project", "p", "--json")] == ["rel-b"]
+    out = box.run("conflicts", "list", "--project", "p", "--limit", "1")
+    assert "Conflicts (project: p): 1, showing 1" in out and "obs-0002 — One" in out, out
+    out = box.run("conflicts", "show", "1")
+    assert "not_conflict [judged]" in out and "source: #2 One" in out and "confidence: 0" in out, out
+    assert box.json("conflicts", "show", "rel-b", "--json")["id"] == 2
+    assert "relation not found" in box.fails("conflicts", "show", "99")
+    out = box.run("conflicts", "stats", "--all")
+    assert "pending              2" in out and "not_conflict         1" in out, out
+    # A backup knows a relation by its sync id, and tells a confidence of 0 from none.
+    box.run("export", "b.json", "--all")
+    relations = {r["sync_id"]: r for r in json.loads((box.cwd / "b.json").read_text(encoding="utf-8"))["relations"]}
+    assert relations["rel-a"]["confidence"] == 0 and "confidence" not in relations["rel-b"] and "id" not in relations["rel-a"], relations
+    with box.db() as conn:
+        conn.execute("update memory_relations set superseded_by_relation_id = 1 where sync_id = 'rel-b'")
+    box.run("export", "b.json", "--all")
+    fresh = Box.__new__(Box)
+    fresh.base, fresh.cwd, fresh.data = box.base, box.cwd, box.base / "fresh"
+    fresh.data.mkdir()
+    fresh.run("import", "b.json")
+    assert fresh.rows("""select r.sync_id, r.confidence, s.sync_id from memory_relations r left join memory_relations s
+        on s.id = r.superseded_by_relation_id order by r.sync_id""") == [("rel-a", 0.0, None), ("rel-b", None, "rel-a"), ("rel-c", None, None)]
+
+
+@test
+def import_newer(box: Box):
+    # Newer is about the instant, not about how it is written.
+    box.run("save", "T", "stored", "--project", "p")
+    with box.db() as conn:
+        conn.execute("update observations set updated_at = '2026-01-01 10:00:00.500000000'")
+    box.run("export", "b.json", "--all")
+    data = json.loads((box.cwd / "b.json").read_text(encoding="utf-8"))
+    for when, updated in (("2026-01-01T10:00:00.4Z", 0), ("2026-01-01T11:00:00+02:00", 0), ("2026-01-01T10:00:00.6Z", 1), ("2026-01-01T09:00:00-02:00", 1)):
+        data["observations"][0] |= {"updated_at": when, "content": when}
+        (box.cwd / "c.json").write_text(json.dumps(data), encoding="utf-8")
+        result = box.json("import", "c.json", "--json")
+        assert result["observations_updated"] == updated, (when, result)
+    assert box.rows("select content from observations") == [("2026-01-01T09:00:00-02:00",)]
+
+
+FAKE_AGENT = """
+import json, sys, time
+prompt = sys.stdin.buffer.read().decode("utf-8")
+if "SLOW" in prompt:
+    time.sleep(30)
+if "BROKEN" in prompt:
+    sys.stderr.write("quota exceeded"); sys.exit(3)
+time.sleep(0.5)
+relation = "not_conflict" if "UNRELATED" in prompt else "conflicts_with"
+print(json.dumps({"type": "result", "result": json.dumps({"Relation": relation, "Confidence": 0.8, "Reasoning": f"{len(prompt)} characters"}),
+                  "duration_ms": 5, "modelUsage": {"fake-model": {}}}))
+"""
+
+
+def fake_agent(box: Box) -> dict:
+    folder = box.base / "bin"
+    folder.mkdir()
+    (folder / "agent.py").write_text(FAKE_AGENT)
+    if os.name == "nt":
+        (folder / "claude.cmd").write_text(f'@"{sys.executable}" "{folder / "agent.py"}"\n')
+    else:
+        (folder / "claude").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{folder / "agent.py"}"\n')
+        (folder / "claude").chmod(0o755)
+    return {"PATH": str(folder) + os.pathsep + os.environ["PATH"], "ENGRAM_AGENT_CLI": "claude"}
+
+
+@test
+def semantic_scan(box: Box):
+    env = fake_agent(box)
+    now = "2026-01-01 00:00:00"
+    big = "ñ" * 24000  # two of these are more than a pipe holds
+    fill(box, [(f"pair{i} topic{i}", big if i == 0 else text, "project", now) for i, text in enumerate(["", "plain", "UNRELATED", "BROKEN", "SLOW"]) for _ in range(2)])
+    scan = ("conflicts", "scan", "--project", "p", "--semantic", "--json", "--timeout-per-call", "4", "--concurrency", "5")
+    # Without a yes no call is made.
+    assert "Aborted" in box.fails(*scan, env=env, stdin="n\n") and "ENGRAM_AGENT_CLI is not set" in box.fails(*scan, "--yes")
+    start = time.perf_counter()
+    dry = box.json(*scan, "--yes", env=env)
+    took = time.perf_counter() - start
+    assert (dry["judged"], dry["skipped"], dry["errors"]) == (2, 1, 2), dry
+    assert took < 15, f"{took:.1f} s: the calls run side by side and the slow one is cut"
+    errors = sorted(v["error"] for v in dry["results"] if v.get("error"))
+    assert errors[0].startswith("agent CLI gave no answer in 4s") and errors[1] == "quota exceeded", errors
+    assert max(int(v["reasoning"].split()[0]) for v in dry["results"] if v["reasoning"]) > 48000, "the whole prompt arrives"
+    assert box.rows("select count(*) from memory_relations") == [(0,)], "a dry run writes nothing"
+    applied = box.json(*scan, "--yes", "--apply", "--max-semantic", "3", env=env)
+    assert applied["capped"] and applied["judged"] == 3 and all(v["applied"] for v in applied["results"]), applied
+    assert box.rows("select relation, judgment_status, marked_by_model from memory_relations order by relation") == [
+        ("conflicts_with", "judged", "fake-model")] * 2 + [("not_conflict", "judged", "fake-model")]
+
+
 def main() -> int:
     global BINARY
     parser = argparse.ArgumentParser()

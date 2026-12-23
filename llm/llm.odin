@@ -6,10 +6,13 @@
 // runtime is embedded in the binary.
 package llm
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
+import "core:time"
 
 Verdict :: struct {
 	relation:   string  `json:"Relation"`,
@@ -76,7 +79,8 @@ select_runner :: proc(explicit: string) -> (Runner, string) {
 	}
 }
 
-Compare :: proc(prompt: string, explicit_runner := "") -> (Verdict, string) {
+// Compare asks the agent CLI about one pair and waits up to timeout for its verdict. It may run in several threads.
+Compare :: proc(prompt: string, explicit_runner := "", timeout := 60 * time.Second) -> (Verdict, string) {
 	runner, rerr := select_runner(explicit_runner)
 	if rerr != "" {
 		return {}, rerr
@@ -89,36 +93,83 @@ Compare :: proc(prompt: string, explicit_runner := "") -> (Verdict, string) {
 		command = []string{"opencode", "run", "--format", "json", "--pure"}
 	}
 
-	stdin_r, stdin_w, pipe_err := os.pipe()
-	if pipe_err != nil {
-		return {}, "cannot create agent CLI stdin pipe"
+	stdout, stderr, exit_code, run_err := run_bounded(resolve_command(command), prompt, timeout)
+	if run_err != "" {
+		return {}, run_err
 	}
-	defer os.close(stdin_r)
-	if _, werr := os.write(stdin_w, transmute([]u8)prompt); werr != nil {
-		os.close(stdin_w)
-		return {}, "cannot write prompt to agent CLI"
-	}
-	os.close(stdin_w)
-
-	desc := os.Process_Desc{command = resolve_command(command), stdin = stdin_r}
-	state, stdout, stderr, exec_err := os.process_exec(desc, context.allocator)
-	if exec_err != nil {
-		return {}, cat("agent CLI failed: ", os.error_string(exec_err))
-	}
-	if !state.exited || state.exit_code != 0 {
-		message := strings.trim_space(string(stderr))
-		if message == "" {
-			message = fmt.tprintf("agent CLI exited with code %d", state.exit_code)
-		}
-		return {}, message
+	if exit_code != 0 {
+		message := strings.trim_space(stderr)
+		return {}, message if message != "" else fmt.aprintf("agent CLI exited with code %d", exit_code)
 	}
 	switch runner {
 	case .claude:
-		return parse_claude(string(stdout))
+		return parse_claude(stdout)
 	case .opencode:
-		return parse_opencode(string(stdout))
+		return parse_opencode(stdout)
 	}
 	return {}, "unsupported agent CLI"
+}
+
+@(private)
+leftovers: [dynamic]string
+@(private)
+leftovers_lock: sync.Mutex
+
+// Cleanup removes the temporary files that could not go while other calls ran. Call it once they are all done.
+Cleanup :: proc() {
+	sync.guard(&leftovers_lock)
+	for path in leftovers {
+		_ = os.remove(path)
+	}
+	clear(&leftovers)
+}
+
+// run_bounded runs a command with input on its standard input, and ends it, with what it started, when the time is
+// up. The three streams are files: a prompt is two whole memories, more than a pipe holds before its reader starts, and
+// a file needs no thread to drain it.
+@(private)
+run_bounded :: proc(command: []string, input: string, timeout: time.Duration) -> (stdout, stderr: string, exit_code: int, err: string) {
+	names := [3]string{"ctxdb-in-*", "ctxdb-out-*", "ctxdb-err-*"}
+	files: [3]^os.File
+	defer for file in files {
+		if file != nil {
+			path := strings.clone(os.name(file), context.temp_allocator)
+			os.close(file)
+			if os.remove(path) != nil {
+				// A child started meanwhile by another thread has a copy of the handle.
+				sync.guard(&leftovers_lock)
+				append(&leftovers, strings.clone(path, runtime.default_allocator()))
+			}
+		}
+	}
+	for &file, i in files {
+		created, ferr := os.create_temp_file("", names[i], {.Inheritable})
+		if ferr != nil {
+			return "", "", 0, cat("cannot create a temporary file for the agent CLI: ", os.error_string(ferr))
+		}
+		file = created
+	}
+	if _, werr := os.write_string(files[0], input); werr != nil {
+		return "", "", 0, "cannot write the prompt for the agent CLI"
+	}
+	if _, serr := os.seek(files[0], 0, .Start); serr != nil {
+		return "", "", 0, "cannot write the prompt for the agent CLI"
+	}
+	process, perr := os.process_start({command = command, stdin = files[0], stdout = files[1], stderr = files[2]})
+	if perr != nil {
+		return "", "", 0, cat("agent CLI failed to start: ", os.error_string(perr))
+	}
+	state, wait_err := os.process_wait(process, timeout)
+	if wait_err != nil || !state.exited {
+		kill_tree(process)
+		_, _ = os.process_wait(process, 5 * time.Second)
+		return "", "", 0, fmt.aprintf("agent CLI gave no answer in %v", timeout)
+	}
+	read_all :: proc(file: ^os.File) -> string {
+		data, rerr := os.read_entire_file_from_path(os.name(file), context.allocator)
+		return string(data) if rerr == nil else ""
+	}
+	return read_all(files[1]), read_all(files[2]), state.exit_code, ""
 }
 
 parse_claude :: proc(raw: string) -> (Verdict, string) {

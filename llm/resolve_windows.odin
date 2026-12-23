@@ -1,6 +1,7 @@
 #+build windows
 package llm
 
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -47,4 +48,12 @@ resolve_command :: proc(command: []string) -> []string {
 		}
 	}
 	return command
+}
+
+// A CLI installed by npm is cmd.exe running node: ending the first leaves the second at work, so the whole tree goes.
+@(private)
+kill_tree :: proc(process: os.Process) {
+	pid := fmt.tprintf("%d", process.pid)
+	_, _, _, _ = os.process_exec({command = {"taskkill", "/T", "/F", "/PID", pid}}, context.temp_allocator)
+	_ = os.process_kill(process)
 }

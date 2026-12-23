@@ -1,6 +1,7 @@
 package store
 
 import "core:fmt"
+import "core:strings"
 import "core:time"
 
 import "../sqlite"
@@ -216,4 +217,30 @@ Now :: proc() -> string {
 	y, mo, d := time.date(now)
 	h, mi, s := time.clock(now)
 	return fmt.aprintf("%04d-%02d-%02d %02d:%02d:%02d.%09d", y, int(mo), d, h, mi, s, time.to_unix_nanoseconds(now) % 1_000_000_000)
+}
+
+// ComparableTime puts the timestamps a store may hold in one order as text (engram normalizeComparableTimestamp):
+// SQLite's shape and RFC 3339, with or without a fraction, become UTC with nanoseconds. Anything else stays as it is.
+ComparableTime :: proc(text: string) -> string {
+	value := strings.trim_space(text)
+	if len(value) < 19 {
+		return value
+	}
+	fraction, rest := "", value[19:]
+	if strings.has_prefix(rest, ".") {
+		end := 1
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end += 1
+		}
+		fraction, rest = rest[1:end], rest[end:]
+	}
+	seconds := strings.concatenate({value[:10], "T", value[11:19], rest if rest != "" else "Z"}, context.temp_allocator)
+	t, consumed := time.rfc3339_to_time_utc(seconds)
+	if consumed == 0 || consumed != len(seconds) {
+		return value
+	}
+	y, mo, d := time.date(t)
+	h, mi, s := time.clock(t)
+	fraction = strings.concatenate({fraction, "000000000"}, context.temp_allocator)[:9]
+	return fmt.aprintf("%04d-%02d-%02d %02d:%02d:%02d.%s", y, int(mo), d, h, mi, s, fraction)
 }

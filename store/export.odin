@@ -2,6 +2,7 @@
 package store
 
 import "core:encoding/json"
+import "core:strconv"
 import "../sqlite"
 import "../util"
 
@@ -41,13 +42,33 @@ Prompt_Tombstone :: struct {
 	deleted_at:      string `json:"deleted_at"`,
 }
 
+// A relation as engram backs it up: known by its sync id, its number left behind, and a confidence of 0 told from none.
+Backup_Relation :: struct {
+	sync_id:                        string     `json:"sync_id"`,
+	source_id:                      string     `json:"source_id"`,
+	target_id:                      string     `json:"target_id"`,
+	relation:                       string     `json:"relation"`,
+	reason:                         string     `json:"reason,omitempty"`,
+	evidence:                       string     `json:"evidence,omitempty"`,
+	confidence:                     Maybe(f64) `json:"confidence,omitempty"`,
+	judgment_status:                string     `json:"judgment_status"`,
+	marked_by_actor:                string     `json:"marked_by_actor,omitempty"`,
+	marked_by_kind:                 string     `json:"marked_by_kind,omitempty"`,
+	marked_by_model:                string     `json:"marked_by_model,omitempty"`,
+	session_id:                     string     `json:"session_id,omitempty"`,
+	superseded_at:                  string     `json:"superseded_at,omitempty"`,
+	superseded_by_relation_sync_id: string     `json:"superseded_by_relation_sync_id,omitempty"`,
+	created_at:                     string     `json:"created_at"`,
+	updated_at:                     string     `json:"updated_at"`,
+}
+
 Export_Data :: struct {
 	version:           string               `json:"version"`,
 	exported_at:       string               `json:"exported_at"`,
 	sessions:          []Session            `json:"sessions"`,
 	observations:      []Backup_Observation `json:"observations"`,
 	prompts:           []Prompt             `json:"prompts"`,
-	relations:         []Relation           `json:"relations,omitempty"`,
+	relations:         []Backup_Relation    `json:"relations,omitempty"`,
 	prompt_tombstones: []Prompt_Tombstone   `json:"prompt_tombstones,omitempty"`,
 }
 
@@ -201,60 +222,26 @@ Export :: proc(s: ^STORE, project_arg: string) -> (Export_Data, string) {
 	sqlite.finalize(&stmt)
 	data.prompts = exact_slice(prompts)
 
-	rel_sql := `
-		SELECT r.id, r.sync_id, ifnull(r.source_id,''), ifnull(r.target_id,''), r.relation,
-		       ifnull(r.reason,''), ifnull(r.evidence,''), ifnull(r.confidence, 0),
-		       r.judgment_status, ifnull(r.marked_by_actor,''), ifnull(r.marked_by_kind,''),
-		       ifnull(r.marked_by_model,''), ifnull(r.session_id,''), ifnull(r.superseded_at,''),
-		       ifnull(ss.sync_id,''), r.created_at, r.updated_at
+	rows, rerr := query(s, `
+		SELECT r.sync_id, ifnull(r.source_id, ''), ifnull(r.target_id, ''), r.relation, ifnull(r.reason, ''), ifnull(r.evidence, ''),
+		       r.confidence IS NOT NULL, ifnull(r.confidence, 0), r.judgment_status, ifnull(r.marked_by_actor, ''), ifnull(r.marked_by_kind, ''),
+		       ifnull(r.marked_by_model, ''), ifnull(r.session_id, ''), ifnull(r.superseded_at, ''), ifnull(ss.sync_id, ''), r.created_at, r.updated_at
 		FROM memory_relations r
-		LEFT JOIN memory_relations ss ON ss.id = r.superseded_by_relation_id`
-	if project_name != "" {
-		rel_sql = cat(rel_sql, ` WHERE r.source_id IN (SELECT sync_id FROM observations WHERE project = ?)
-			AND r.target_id IN (SELECT sync_id FROM observations WHERE project = ?)`)
+		LEFT JOIN memory_relations ss ON ss.id = r.superseded_by_relation_id
+		WHERE ?1 = '' OR (r.source_id IN (SELECT sync_id FROM observations WHERE project = ?1)
+			AND r.target_id IN (SELECT sync_id FROM observations WHERE project = ?1))
+		ORDER BY r.created_at, r.sync_id`, project_name)
+	if rerr != "" {
+		return data, rerr
 	}
-	rel_sql = cat(rel_sql, " ORDER BY r.created_at, r.sync_id")
-	stmt, err = sqlite.prepare(s.db, rel_sql)
-	if err != "" {
-		return data, err
-	}
-	if project_name != "" {
-		_ = sqlite.bind_text(&stmt, 1, project_name)
-		_ = sqlite.bind_text(&stmt, 2, project_name)
-	}
-	relations := make([dynamic]Relation)
-	for {
-		has, serr := sqlite.step(&stmt)
-		if serr != "" {
-			sqlite.finalize(&stmt)
-			delete(relations)
-			return data, serr
+	data.relations = make([]Backup_Relation, len(rows))
+	for r, i in rows {
+		confidence: Maybe(f64)
+		if r[6] == "1" {
+			confidence = strconv.parse_f64(r[7]) or_else 0
 		}
-		if !has {
-			break
-		}
-		rel: Relation
-		rel.id = sqlite.column_int(&stmt, 0)
-		rel.sync_id = sqlite.column_text(&stmt, 1)
-		rel.source_id = sqlite.column_text(&stmt, 2)
-		rel.target_id = sqlite.column_text(&stmt, 3)
-		rel.relation = sqlite.column_text(&stmt, 4)
-		rel.reason = sqlite.column_text(&stmt, 5)
-		rel.evidence = sqlite.column_text(&stmt, 6)
-		rel.confidence = sqlite.column_double(&stmt, 7)
-		rel.judgment_status = sqlite.column_text(&stmt, 8)
-		rel.marked_by_actor = sqlite.column_text(&stmt, 9)
-		rel.marked_by_kind = sqlite.column_text(&stmt, 10)
-		rel.marked_by_model = sqlite.column_text(&stmt, 11)
-		rel.session_id = sqlite.column_text(&stmt, 12)
-		rel.superseded_at = sqlite.column_text(&stmt, 13)
-		rel.superseded_by_sync_id = sqlite.column_text(&stmt, 14)
-		rel.created_at = sqlite.column_text(&stmt, 15)
-		rel.updated_at = sqlite.column_text(&stmt, 16)
-		append(&relations, rel)
+		data.relations[i] = {r[0], r[1], r[2], r[3], r[4], r[5], confidence, r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16]}
 	}
-	sqlite.finalize(&stmt)
-	data.relations = exact_slice(relations)
 
 	stmt, err = sqlite.prepare(s.db, "SELECT sync_id, ifnull(session_id,''), ifnull(project,''), ifnull(source_inbox_id,''), deleted_at FROM prompt_tombstones ORDER BY sync_id")
 	if err == "" {
@@ -321,7 +308,7 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 		if gerr == "" {
 			incoming := obs.updated_at
 			current := existing.updated_at
-			if incoming == "" || current == "" || incoming <= current {
+			if incoming == "" || current == "" || ComparableTime(incoming) <= ComparableTime(current) {
 				result.observations_skipped_stale += 1
 				continue
 			}
@@ -420,8 +407,8 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 		}
 		ins, ierr := sqlite.prepare(s.db, `
 			INSERT INTO user_prompts (sync_id, session_id, content, project, created_at, source_inbox_id)
-			SELECT ?, ?, ?, ?, ?, ?
-			WHERE NOT EXISTS (SELECT 1 FROM user_prompts WHERE sync_id = ?)`)
+			SELECT ?1, ?2, ?3, ?4, ?5, ?6
+			WHERE NOT EXISTS (SELECT 1 FROM user_prompts WHERE sync_id = ?1 OR (session_id = ?2 AND source_inbox_id = ?6))`)
 		if ierr != "" {
 			_ = sqlite.exec(s.db, "ROLLBACK")
 			return result, ierr
@@ -429,10 +416,9 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 		_ = sqlite.bind_text(&ins, 1, sync_id)
 		_ = sqlite.bind_text(&ins, 2, p.session_id)
 		_ = sqlite.bind_text(&ins, 3, p.content)
-		_ = bind_nullable(&ins, 4, p.project)
+		_ = sqlite.bind_text(&ins, 4, p.project)
 		_ = sqlite.bind_text(&ins, 5, p.created_at)
 		_ = bind_nullable(&ins, 6, p.source_inbox_id)
-		_ = sqlite.bind_text(&ins, 7, sync_id)
 		_, serr := sqlite.step(&ins)
 		sqlite.finalize(&ins)
 		if serr != "" {
@@ -461,7 +447,11 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 		_ = sqlite.bind_text(&ins, 4, rel.relation)
 		_ = bind_nullable(&ins, 5, rel.reason)
 		_ = bind_nullable(&ins, 6, rel.evidence)
-		_ = sqlite.bind_double(&ins, 7, rel.confidence)
+		if confidence, given := rel.confidence.?; given {
+			_ = sqlite.bind_double(&ins, 7, confidence)
+		} else {
+			_ = sqlite.bind_null(&ins, 7)
+		}
 		_ = sqlite.bind_text(&ins, 8, rel.judgment_status)
 		_ = bind_nullable(&ins, 9, rel.marked_by_actor)
 		_ = bind_nullable(&ins, 10, rel.marked_by_kind)
@@ -478,6 +468,18 @@ Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
 		}
 		if sqlite.changes(s.db) > 0 {
 			result.relations_imported += 1
+		}
+	}
+
+	// Once all are in: the one that supersedes may come later.
+	for rel in data.relations {
+		if rel.superseded_by_relation_sync_id == "" {
+			continue
+		}
+		if _, lerr := query(s, `UPDATE memory_relations SET superseded_by_relation_id = (SELECT id FROM memory_relations WHERE sync_id = ?1)
+			WHERE sync_id = ?2 AND superseded_by_relation_id IS NULL`, rel.superseded_by_relation_sync_id, rel.sync_id); lerr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return result, lerr
 		}
 	}
 

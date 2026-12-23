@@ -50,7 +50,7 @@ Relation :: struct {
 	relation:               string  `json:"relation"`,
 	reason:                 string  `json:"reason,omitempty"`,
 	evidence:               string  `json:"evidence,omitempty"`,
-	confidence:             f64     `json:"confidence,omitempty"`,
+	confidence:             Maybe(f64) `json:"confidence,omitempty"`,
 	judgment_status:        string  `json:"judgment_status"`,
 	marked_by_actor:        string  `json:"marked_by_actor,omitempty"`,
 	marked_by_kind:         string  `json:"marked_by_kind,omitempty"`,
@@ -103,23 +103,6 @@ Judge_By_Semantic_Params :: struct {
 	confidence: f64,
 	reasoning:  string,
 	model:      string,
-}
-
-Scan_Options :: struct {
-	project:  string,
-	limit:    int,
-	apply:    bool,
-	max_insert: int,
-}
-
-Scan_Result :: struct {
-	project:           string `json:"project"`,
-	inspected:         int    `json:"inspected"`,
-	candidates_found:  int    `json:"candidates_found"`,
-	already_related:   int    `json:"already_related"`,
-	inserted:          int    `json:"inserted"`,
-	capped:            bool   `json:"capped"`,
-	dry_run:           bool   `json:"dry_run"`,
 }
 
 GetObservationBySyncID :: proc(s: ^STORE, sync_id: string) -> (Observation, string) {
@@ -372,70 +355,56 @@ JudgeBySemantic :: proc(s: ^STORE, p: Judge_By_Semantic_Params) -> (string, stri
 	return existing_sync, ""
 }
 
-ListRelations :: proc(s: ^STORE, project, status: string, limit: int) -> ([]Relation_Item, string) {
-	project_name, _ := util.NormalizeProject(project)
-	sql := `
-		SELECT r.id, r.sync_id, r.relation, r.judgment_status,
-		       ifnull(r.source_id,''), ifnull(src.title,''),
-		       ifnull(r.target_id,''), ifnull(tgt.title,''),
-		       r.created_at, r.updated_at
-		FROM memory_relations r
-		LEFT JOIN observations src ON src.sync_id = r.source_id AND src.deleted_at IS NULL
-		LEFT JOIN observations tgt ON tgt.sync_id = r.target_id AND tgt.deleted_at IS NULL
-		WHERE 1=1`
-	if project_name != "" {
-		sql = cat(sql, " AND (ifnull(src.project,'') = ? OR ifnull(tgt.project,'') = ?)")
-	}
-	if status != "" {
-		sql = cat(sql, " AND r.judgment_status = ?")
-	}
-	sql = cat(sql, " ORDER BY r.created_at DESC")
-	if limit > 0 {
-		sql = cat(sql, " LIMIT ?")
-	}
-	stmt, err := sqlite.prepare(s.db, sql)
+List_Relations_Options :: struct {
+	project, status: string, // "" is any
+	since:           string, // a UTC time; "" is no limit
+	limit:           int,    // 0 is no limit
+	// Only what may need someone: without the pairs judged not to conflict, and without pending pairs of two
+	// projects, which no verdict can be recorded for.
+	actionable:      bool,
+}
+
+@(private = "file")
+RELATIONS_FROM :: `
+	FROM memory_relations r
+	LEFT JOIN observations src ON src.sync_id = r.source_id AND src.deleted_at IS NULL
+	LEFT JOIN observations tgt ON tgt.sync_id = r.target_id AND tgt.deleted_at IS NULL
+	WHERE (?1 = '' OR ifnull(src.project, '') = ?1 OR ifnull(tgt.project, '') = ?1)
+	  AND (?2 = '' OR r.judgment_status = ?2)
+	  AND (?3 = '' OR julianday(r.created_at) >= julianday(?3))
+	  AND (?4 = 0 OR (r.relation <> 'not_conflict' AND NOT (r.judgment_status = 'pending'
+	       AND ifnull(src.project, '') <> '' AND ifnull(tgt.project, '') <> '' AND src.project <> tgt.project)))`
+
+// ListRelations gives the newest relations first, and how many there are without the limit.
+ListRelations :: proc(s: ^STORE, o: List_Relations_Options) -> (items: []Relation_Item, total: int, err: string) {
+	project_name, _ := util.NormalizeProject(o.project)
+	total, err = query_int(s, "SELECT COUNT(*)" + RELATIONS_FROM, project_name, o.status, o.since, o.actionable)
 	if err != "" {
-		return nil, err
+		return
 	}
-	defer sqlite.finalize(&stmt)
-	idx := 1
-	if project_name != "" {
-		_ = sqlite.bind_text(&stmt, idx, project_name)
-		idx += 1
-		_ = sqlite.bind_text(&stmt, idx, project_name)
-		idx += 1
+	rows, qerr := query(s, `SELECT r.id, r.sync_id, r.relation, r.judgment_status, ifnull(r.source_id, ''), ifnull(src.title, ''),
+		ifnull(r.target_id, ''), ifnull(tgt.title, ''), r.created_at, r.updated_at` + RELATIONS_FROM + " ORDER BY r.created_at DESC, r.id DESC LIMIT ?5",
+		project_name, o.status, o.since, o.actionable, o.limit if o.limit > 0 else -1)
+	if qerr != "" {
+		return nil, 0, qerr
 	}
-	if status != "" {
-		_ = sqlite.bind_text(&stmt, idx, status)
-		idx += 1
+	items = make([]Relation_Item, len(rows))
+	for r, i in rows {
+		items[i] = {i64(atoi(r[0])), r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]}
 	}
-	if limit > 0 {
-		_ = sqlite.bind_int(&stmt, idx, i64(limit))
+	return items, total, ""
+}
+
+// RelationSyncID turns the number of a relation into its sync id; a sync id stays as it is.
+RelationSyncID :: proc(s: ^STORE, id: string) -> (string, string) {
+	if atoi(id) <= 0 {
+		return id, ""
 	}
-	out := make([dynamic]Relation_Item)
-	for {
-		has, serr := sqlite.step(&stmt)
-		if serr != "" {
-			delete(out)
-			return nil, serr
-		}
-		if !has {
-			break
-		}
-		item: Relation_Item
-		item.id = sqlite.column_int(&stmt, 0)
-		item.sync_id = sqlite.column_text(&stmt, 1)
-		item.relation = sqlite.column_text(&stmt, 2)
-		item.judgment_status = sqlite.column_text(&stmt, 3)
-		item.source_id = sqlite.column_text(&stmt, 4)
-		item.source_title = sqlite.column_text(&stmt, 5)
-		item.target_id = sqlite.column_text(&stmt, 6)
-		item.target_title = sqlite.column_text(&stmt, 7)
-		item.created_at = sqlite.column_text(&stmt, 8)
-		item.updated_at = sqlite.column_text(&stmt, 9)
-		append(&out, item)
+	rows, err := query(s, "SELECT sync_id FROM memory_relations WHERE id = ?", atoi(id))
+	if err == "" && len(rows) == 0 {
+		err = "relation not found"
 	}
-	return exact_slice(out), ""
+	return rows[0][0] if err == "" else "", err
 }
 
 RelationStats :: proc(s: ^STORE, project: string) -> (Relation_Stats, string) {
@@ -500,122 +469,6 @@ count_table :: proc(s: ^STORE, table: string, filter: string) -> int {
 	return int(sqlite.column_int(&stmt, 0))
 }
 
-// ScanProject is a deterministic local conflict-candidate pass. It does not
-// call an LLM; semantic verdicts are persisted separately with mem_compare or
-// mem_judge.
-ScanProject :: proc(s: ^STORE, opts: Scan_Options) -> (Scan_Result, string) {
-	project_name, _ := util.NormalizeProject(opts.project)
-	if project_name == "" {
-		return {}, ERR_PROJECT_REQUIRED
-	}
-	limit := opts.limit
-	if limit <= 0 {
-		limit = 100
-	}
-	max_insert := opts.max_insert
-	if max_insert <= 0 {
-		max_insert = 100
-	}
-	result := Scan_Result{project = project_name, dry_run = !opts.apply}
-	stmt, err := sqlite.prepare(s.db, `
-		SELECT id, ifnull(sync_id,''), title, type, scope
-		FROM observations
-		WHERE LOWER(project) = ? AND deleted_at IS NULL
-		ORDER BY id ASC LIMIT ?`)
-	if err != "" {
-		return result, err
-	}
-	defer sqlite.finalize(&stmt)
-	_ = sqlite.bind_text(&stmt, 1, project_name)
-	_ = sqlite.bind_int(&stmt, 2, i64(limit))
-
-	type_sources := make([dynamic]struct {
-		id:      i64,
-		sync_id: string,
-		title:   string,
-		type:    string,
-		scope:   string,
-	})
-	defer delete(type_sources)
-	for {
-		has, serr := sqlite.step(&stmt)
-		if serr != "" {
-			return result, serr
-		}
-		if !has {
-			break
-		}
-		append(&type_sources, {
-			id = sqlite.column_int(&stmt, 0),
-			sync_id = sqlite.column_text(&stmt, 1),
-			title = sqlite.column_text(&stmt, 2),
-			type = sqlite.column_text(&stmt, 3),
-			scope = sqlite.column_text(&stmt, 4),
-		})
-	}
-	result.inspected = len(type_sources)
-
-	// Bound every source title before any FTS work, as engram's scanCandidateBatch does.
-	for source in type_sources {
-		if verr := util.ValidateFTSQueryLength(source.title); verr != "" {
-			return result, cat("scanCandidateBatch: ", verr)
-		}
-	}
-	for source in type_sources {
-		fts_query := util.SanitizeFTS(source.title)
-		if strings.trim_space(fts_query) == "" {
-			continue
-		}
-		cand_stmt, cerr := sqlite.prepare(s.db, `
-			SELECT o.id, ifnull(o.sync_id,''), o.title
-			FROM observations_fts fts
-			CROSS JOIN observations o ON o.id = fts.rowid
-			WHERE observations_fts MATCH ?
-			  AND o.deleted_at IS NULL
-			  AND LOWER(o.project) = ?
-			  AND o.id != ?
-			ORDER BY bm25(observations_fts) ASC
-			LIMIT 3`)
-		if cerr != "" {
-			continue
-		}
-		_ = sqlite.bind_text(&cand_stmt, 1, fts_query)
-		_ = sqlite.bind_text(&cand_stmt, 2, project_name)
-		_ = sqlite.bind_int(&cand_stmt, 3, source.id)
-		for {
-			has, serr := sqlite.step(&cand_stmt)
-			if serr != "" || !has {
-				break
-			}
-			candidate_sync := sqlite.column_text(&cand_stmt, 1)
-			if candidate_sync == "" {
-				continue
-			}
-			result.candidates_found += 1
-			exists, eerr := relation_pair_exists(s, source.sync_id, candidate_sync)
-			if eerr != "" {
-				continue
-			}
-			if exists {
-				result.already_related += 1
-				continue
-			}
-			if !opts.apply || result.inserted >= max_insert {
-				if result.inserted >= max_insert {
-					result.capped = true
-				}
-				continue
-			}
-			if _, ierr := insert_pending_relation(s, source.sync_id, candidate_sync); ierr != "" {
-				continue
-			}
-			result.inserted += 1
-		}
-		sqlite.finalize(&cand_stmt)
-	}
-	return result, ""
-}
-
 relation_pair_exists :: proc(s: ^STORE, a, b: string) -> (bool, string) {
 	stmt, err := sqlite.prepare(s.db, `
 		SELECT 1 FROM memory_relations
@@ -651,126 +504,4 @@ insert_pending_relation :: proc(s: ^STORE, source_sync, target_sync: string) -> 
 	_ = sqlite.bind_text(&stmt, 3, target_sync)
 	_, serr := sqlite.step(&stmt)
 	return sync_id, serr
-}
-
-Candidate_Pair :: struct {
-	source_id:      i64    `json:"source_id"`,
-	source_sync_id: string `json:"source_sync_id"`,
-	source_title:   string `json:"source_title"`,
-	source_type:    string `json:"source_type"`,
-	source_content: string `json:"source_content"`,
-	target_id:      i64    `json:"target_id"`,
-	target_sync_id: string `json:"target_sync_id"`,
-	target_title:   string `json:"target_title"`,
-	target_type:    string `json:"target_type"`,
-	target_content: string `json:"target_content"`
-}
-
-// FindCandidatePairs returns lexical FTS candidate pairs without writing
-// relation rows. It is used by the semantic scan, which asks an external LLM
-// to judge each pair.
-FindCandidatePairs :: proc(s: ^STORE, project_arg: string, inspection_arg, per_source_arg: int) -> ([]Candidate_Pair, string) {
-	project_name, _ := util.NormalizeProject(project_arg)
-	if project_name == "" {
-		return nil, ERR_PROJECT_REQUIRED
-	}
-	inspection_limit := inspection_arg
-	candidates_per_source := per_source_arg
-	if inspection_limit <= 0 { inspection_limit = 100 }
-	if candidates_per_source <= 0 { candidates_per_source = 3 }
-	stmt, err := sqlite.prepare(s.db, `
-		SELECT id, ifnull(sync_id,''), title, type, content
-		FROM observations
-		WHERE LOWER(project) = ? AND deleted_at IS NULL
-		ORDER BY id ASC LIMIT ?`)
-	if err != "" {
-		return nil, err
-	}
-	defer sqlite.finalize(&stmt)
-	_ = sqlite.bind_text(&stmt, 1, project_name)
-	_ = sqlite.bind_int(&stmt, 2, i64(inspection_limit))
-
-	Source :: struct {
-		id:      i64,
-		sync_id: string,
-		title:   string,
-		typ:     string,
-		content: string,
-	}
-	sources := make([dynamic]Source)
-	defer delete(sources)
-	for {
-		has, serr := sqlite.step(&stmt)
-		if serr != "" {
-			return nil, serr
-		}
-		if !has { break }
-		append(&sources, Source{
-			id = sqlite.column_int(&stmt, 0),
-			sync_id = sqlite.column_text(&stmt, 1),
-			title = sqlite.column_text(&stmt, 2),
-			typ = sqlite.column_text(&stmt, 3),
-			content = sqlite.column_text(&stmt, 4),
-		})
-	}
-
-	out := make([dynamic]Candidate_Pair)
-	seen := make(map[string]bool)
-	defer delete(seen)
-	for source in sources {
-		if verr := util.ValidateFTSQueryLength(source.title); verr != "" {
-			delete(out)
-			return nil, cat("scanCandidateBatch: ", verr)
-		}
-	}
-	for source in sources {
-		fts_query := util.SanitizeFTS(source.title)
-		if strings.trim_space(fts_query) == "" { continue }
-		cand, cerr := sqlite.prepare(s.db, `
-			SELECT o.id, ifnull(o.sync_id,''), o.title, o.type, o.content
-			FROM observations_fts fts
-			CROSS JOIN observations o ON o.id = fts.rowid
-			WHERE observations_fts MATCH ?
-			  AND o.deleted_at IS NULL
-			  AND LOWER(o.project) = ?
-			  AND o.id != ?
-			ORDER BY bm25(observations_fts) ASC
-			LIMIT ?`)
-		if cerr != "" { continue }
-		_ = sqlite.bind_text(&cand, 1, fts_query)
-		_ = sqlite.bind_text(&cand, 2, project_name)
-		_ = sqlite.bind_int(&cand, 3, source.id)
-		_ = sqlite.bind_int(&cand, 4, i64(candidates_per_source))
-		for {
-			has, serr := sqlite.step(&cand)
-			if serr != "" || !has { break }
-			target_id := sqlite.column_int(&cand, 0)
-			target_sync := sqlite.column_text(&cand, 1)
-			if target_sync == "" { continue }
-			key := pair_key(source.sync_id, target_sync)
-			if seen[key] { continue }
-			seen[key] = true
-			pair: Candidate_Pair
-			pair.source_id = source.id
-			pair.source_sync_id = source.sync_id
-			pair.source_title = source.title
-			pair.source_type = source.typ
-			pair.source_content = source.content
-			pair.target_id = target_id
-			pair.target_sync_id = target_sync
-			pair.target_title = sqlite.column_text(&cand, 2)
-			pair.target_type = sqlite.column_text(&cand, 3)
-			pair.target_content = sqlite.column_text(&cand, 4)
-			append(&out, pair)
-		}
-		sqlite.finalize(&cand)
-	}
-	return exact_slice(out), ""
-}
-
-pair_key :: proc(a, b: string) -> string {
-	if a < b {
-		return cat(a, "|", b)
-	}
-	return cat(b, "|", a)
 }

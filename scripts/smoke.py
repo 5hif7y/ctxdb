@@ -373,9 +373,9 @@ def main() -> int:
                       "related", "0.8", "--reason", "smoke comparison")
         rel_id = json.loads(compare)["sync_id"]
         assert rel_id
-        shown = json.loads(run(binary, data_dir, "conflicts", "show", rel_id))
+        shown = json.loads(run(binary, data_dir, "conflicts", "show", rel_id, "--json"))
         assert shown["judgment_status"] == "judged", shown
-        assert json.loads(run(binary, data_dir, "conflicts", "stats", "--project", "ctxdb"))["by_relation"]
+        assert json.loads(run(binary, data_dir, "conflicts", "stats", "--project", "ctxdb", "--json"))["by_relation"]
 
         # ── Semantic conflict scan via an external agent CLI ───────────────
         run(binary, data_dir, "save", "Semantic A", "JWT tokens are stateless", "--type", "decision")
@@ -395,7 +395,7 @@ def main() -> int:
                 (fakebin / "claude.cmd").write_text("@echo off" + chr(10) + "more >nul" + chr(10) + "echo " + answer + chr(10))
             semantic = run(
                 binary, data_dir, "conflicts", "scan", "--semantic", "--project", "ctxdb",
-                "--apply", "--limit", "20", "--max-semantic", "5",
+                "--apply", "--limit", "20", "--max-semantic", "5", "--yes", "--json",
                 extra_env={
                     "ENGRAM_AGENT_CLI": "claude",
                     "PATH": str(fakebin) + os.pathsep + os.environ.get("PATH", ""),

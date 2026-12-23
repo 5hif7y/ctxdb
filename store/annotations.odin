@@ -73,7 +73,7 @@ Version_Page :: struct {
 	history:           []Observation_Version `json:"history"`,
 	version_count:     int                   `json:"version_count"`,
 	history_truncated: bool                  `json:"history_truncated,omitempty"`,
-	history_cursor:    int                   `json:"history_cursor,omitempty"`, // for the page before this one
+	history_cursor:    Maybe(int)            `json:"history_cursor,omitempty"`, // for the page before this one
 }
 
 // GetObservationVersions gives the newest VERSION_PAGE versions before cursor, oldest first; cursor 0 starts from the
