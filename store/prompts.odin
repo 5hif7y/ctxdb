@@ -4,7 +4,7 @@ import "../sqlite"
 import "../util"
 
 AddPrompt :: proc(s: ^STORE, p: AddPromptParams) -> (i64, string) {
-	content := util.StripPrivateTags(p.content)
+	content, _ := util.TruncateContent(util.StripPrivateTags(p.content), s.cfg.max_observation_length)
 	if content == "" {
 		return 0, ERR_CONTENT_REQUIRED
 	}
@@ -40,11 +40,50 @@ AddPrompt :: proc(s: ^STORE, p: AddPromptParams) -> (i64, string) {
 	_ = bind_nullable(&stmt, 2, p.source_inbox_id)
 	_ = sqlite.bind_text(&stmt, 3, p.session_id)
 	_ = sqlite.bind_text(&stmt, 4, content)
-	_ = bind_nullable(&stmt, 5, project_name)
+	_ = sqlite.bind_text(&stmt, 5, project_name)
 	if _, serr := sqlite.step(&stmt); serr != "" {
 		return 0, serr
 	}
 	return sqlite.last_insert_rowid(s.db), ""
+}
+
+// AddPromptIfMissing adds a prompt unless the session already holds the same content for the same project (engram
+// store.AddPromptIfMissing): the id of the one found or added, and whether it was added.
+AddPromptIfMissing :: proc(s: ^STORE, p: AddPromptParams) -> (i64, bool, string) {
+	content, _ := util.TruncateContent(util.StripPrivateTags(p.content), s.cfg.max_observation_length)
+	if content == "" {
+		return 0, false, ERR_CONTENT_REQUIRED
+	}
+	project_name, perr := resolve_write_project(s, p.session_id, p.project)
+	if perr != "" {
+		return 0, false, perr
+	}
+	project_name, _ = util.NormalizeProject(project_name)
+	stmt, err := sqlite.prepare(s.db, `
+		SELECT id FROM user_prompts
+		WHERE session_id = ? AND ifnull(project, '') = ? AND content = ?
+		ORDER BY id DESC LIMIT 1`)
+	if err != "" {
+		return 0, false, err
+	}
+	_ = sqlite.bind_text(&stmt, 1, p.session_id)
+	_ = sqlite.bind_text(&stmt, 2, project_name)
+	_ = sqlite.bind_text(&stmt, 3, content)
+	has_row, serr := sqlite.step(&stmt)
+	if serr == "" && has_row {
+		found := sqlite.column_int(&stmt, 0)
+		sqlite.finalize(&stmt)
+		return found, false, ""
+	}
+	sqlite.finalize(&stmt)
+	if serr != "" {
+		return 0, false, serr
+	}
+	added := p
+	added.project = project_name
+	added.content = content
+	id, aerr := AddPrompt(s, added)
+	return id, aerr == "", aerr
 }
 
 RecentPrompts :: proc(s: ^STORE, project_arg: string, limit_arg: int) -> ([]Prompt, string) {
@@ -93,6 +132,14 @@ RecentPrompts :: proc(s: ^STORE, project_arg: string, limit_arg: int) -> ([]Prom
 }
 
 SearchPrompts :: proc(s: ^STORE, query, project_arg: string, limit_arg: int) -> ([]Prompt, string) {
+	if verr := util.ValidateFTSQueryLength(query); verr != "" {
+		return nil, verr
+	}
+	if util.HasShortFTSTerm(query) {
+		if verr := util.ValidateShortTermFTSQuery(query); verr != "" {
+			return nil, verr
+		}
+	}
 	project_name, _ := util.NormalizeProject(project_arg)
 	limit := limit_arg
 	if limit <= 0 {
@@ -103,7 +150,6 @@ SearchPrompts :: proc(s: ^STORE, query, project_arg: string, limit_arg: int) -> 
 		sql = `SELECT p.id, ifnull(p.sync_id,''), p.session_id, p.content, ifnull(p.project,''), p.created_at, ifnull(p.source_inbox_id,'')
 			FROM user_prompts p WHERE `
 		terms := util.SplitSearchTerms(query)
-	defer delete(terms)
 		defer delete(terms)
 		if len(terms) == 0 {
 			return nil, ""

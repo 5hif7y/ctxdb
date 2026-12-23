@@ -17,6 +17,7 @@ Watch_Options :: struct {
 	force:      bool,
 	graph_mode: string,
 	interval:   time.Duration,
+	org:        string,
 }
 
 // Package-private stop flag shared with the platform signal adapter.
@@ -50,7 +51,7 @@ Watch :: proc(s: ^store.STORE, opts: Watch_Options) -> (int, string) {
 			mode = "skip"
 		}
 		force := opts.force && cycles == 1
-		result, err := Export(s, opts.vault, opts.project, opts.limit, opts.since, force, mode)
+		result, err := Export(s, opts.vault, opts.project, opts.limit, opts.since, force, mode, opts.org)
 		if err != "" {
 			fmt.eprintfln("[ctxdb] obsidian sync error: %s", err)
 		} else if cycles == 1 ||

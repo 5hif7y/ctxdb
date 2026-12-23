@@ -29,6 +29,7 @@ scan_search_result :: proc(stmt: ^sqlite.STMT) -> SearchResult {
 	sr.tool_name = base.tool_name
 	sr.project = base.project
 	sr.scope = base.scope
+	sr.org = base.org
 	sr.topic_key = base.topic_key
 	sr.revision_count = base.revision_count
 	sr.duplicate_count = base.duplicate_count
@@ -39,7 +40,7 @@ scan_search_result :: proc(stmt: ^sqlite.STMT) -> SearchResult {
 	sr.updated_at = base.updated_at
 	sr.deleted_at = base.deleted_at
 	sr.superseded_by_sync_id = base.superseded_by_sync_id
-	sr.rank = sqlite.column_double(stmt, 19)
+	sr.rank = sqlite.column_double(stmt, OBS_COLUMN_COUNT)
 	return sr
 }
 
@@ -52,6 +53,16 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 	if strings.trim_space(query) == "" {
 		return nil, ""
 	}
+	if verr := util.ValidateFTSQueryLength(query); verr != "" {
+		return nil, verr
+	}
+	if util.HasShortFTSTerm(query) {
+		if verr := util.ValidateShortTermFTSQuery(query); verr != "" {
+			return nil, verr
+		}
+	}
+	opts := opts
+	opts.org = strings.trim_space(opts.org) // engram 0efd6ad: trimmed; blank is no filter
 	project_name, _ := util.NormalizeProject(opts.project)
 	limit := opts.limit
 	if limit <= 0 {
@@ -77,6 +88,9 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 		if opts.scope != "" {
 			sql = cat(sql, " AND o.scope = ?")
 		}
+		if opts.org != "" {
+			sql = cat(sql, " AND o.org = ?")
+		}
 		sql = cat(sql, " ORDER BY o.updated_at DESC LIMIT ?")
 		stmt, err := sqlite.prepare(s.db, sql)
 		if err == "" {
@@ -93,6 +107,10 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 			}
 			if opts.scope != "" {
 				_ = sqlite.bind_text(&stmt, idx, util.NormalizeScope(opts.scope))
+				idx += 1
+			}
+			if opts.org != "" {
+				_ = sqlite.bind_text(&stmt, idx, opts.org)
 				idx += 1
 			}
 			_ = sqlite.bind_int(&stmt, idx, i64(limit))
@@ -161,7 +179,6 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	if opts.match_mode == "any" {
 		// "any" drops the implicit AND by joining quoted terms with OR.
 		terms := util.SplitSearchTerms(query)
-	defer delete(terms)
 		defer delete(terms)
 		quoted := make([dynamic]string, 0, len(terms))
 		defer delete(quoted)
@@ -199,6 +216,9 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	if opts.scope != "" {
 		sql = cat(sql, " AND o.scope = ?")
 	}
+	if opts.org != "" {
+		sql = cat(sql, " AND o.org = ?")
+	}
 	sql = cat(sql, " ORDER BY ", composite_rank, " ASC, COALESCE(NULLIF(o.sync_id, ''), printf('%020d', o.id)) ASC, o.id ASC LIMIT ?")
 
 	stmt, err := sqlite.prepare(s.db, sql)
@@ -219,6 +239,10 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	}
 	if opts.scope != "" {
 		_ = sqlite.bind_text(&stmt, idx, util.NormalizeScope(opts.scope))
+		idx += 1
+	}
+	if opts.org != "" {
+		_ = sqlite.bind_text(&stmt, idx, opts.org)
 		idx += 1
 	}
 	_ = sqlite.bind_int(&stmt, idx, i64(limit))
@@ -252,6 +276,9 @@ search_like :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name:
 	if opts.scope != "" {
 		sql = cat(sql, " AND o.scope = ?")
 	}
+	if opts.org != "" {
+		sql = cat(sql, " AND o.org = ?")
+	}
 	sql = cat(sql, " ORDER BY datetime(o.updated_at) DESC, o.id DESC LIMIT ?")
 
 	stmt, err := sqlite.prepare(s.db, sql)
@@ -279,6 +306,10 @@ search_like :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name:
 		_ = sqlite.bind_text(&stmt, idx, util.NormalizeScope(opts.scope))
 		idx += 1
 	}
+	if opts.org != "" {
+		_ = sqlite.bind_text(&stmt, idx, opts.org)
+		idx += 1
+	}
 	_ = sqlite.bind_int(&stmt, idx, i64(limit))
 	return collect_search(&stmt)
 }
@@ -299,9 +330,41 @@ collect_search :: proc(stmt: ^sqlite.STMT) -> ([]SearchResult, string) {
 	return exact_slice(out), ""
 }
 
-// String helpers used by MCP compact rendering.
-truncate_for_search :: proc(s: string) -> string {
-	return util.TruncateRunes(s, 300)
+// SearchPreviews is the short form of search results, with the state of each and the relations that change how it
+// should be read: what a caller needs to choose which to get in full.
+SearchPreviews :: proc(s: ^STORE, results: []SearchResult) -> ([]SearchPreviewResult, string) {
+	ids := make([]string, len(results), context.temp_allocator)
+	for r, i in results {
+		ids[i] = r.sync_id
+	}
+	relations, err := AnnotateObservations(s, ids)
+	if err != "" {
+		return nil, err
+	}
+	now := Now()
+	out := make([]SearchPreviewResult, len(results))
+	for r, i in results {
+		preview := util.TruncateRunes(r.content, 300)
+		out[i] = {
+			id = r.id,
+			sync_id = r.sync_id,
+			type = r.type,
+			title = r.title,
+			preview = preview,
+			truncated = preview != r.content,
+			project = r.project,
+			topic_key = r.topic_key,
+			scope = r.scope,
+			org = r.org,
+			state = observation_state(AsObservation(r), now),
+			review_after = r.review_after,
+			pinned = r.pinned,
+			created_at = r.created_at,
+			rank = r.rank,
+			relations = relations[r.sync_id],
+		}
+	}
+	return out, ""
 }
 
 AsObservation :: proc(r: SearchResult) -> Observation {
@@ -315,6 +378,7 @@ AsObservation :: proc(r: SearchResult) -> Observation {
 	o.tool_name = r.tool_name
 	o.project = r.project
 	o.scope = r.scope
+	o.org = r.org
 	o.topic_key = r.topic_key
 	o.revision_count = r.revision_count
 	o.duplicate_count = r.duplicate_count

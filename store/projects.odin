@@ -1,13 +1,12 @@
 package store
 
-import "core:fmt"
 import "core:strings"
 
 import "../sqlite"
 import "../util"
 
 GetStats :: proc(s: ^STORE) -> (Stats, string) {
-	return stats_for_project(s, "")
+	return GetStatsScope(s, "")
 }
 
 GetStatsProject :: proc(s: ^STORE, project_arg: string) -> (Stats, string) {
@@ -15,10 +14,11 @@ GetStatsProject :: proc(s: ^STORE, project_arg: string) -> (Stats, string) {
 	if strings.trim_space(project_name) == "" {
 		return {}, ERR_PROJECT_REQUIRED
 	}
-	return stats_for_project(s, project_name)
+	return GetStatsScope(s, project_name)
 }
 
-stats_for_project :: proc(s: ^STORE, project_name: string) -> (Stats, string) {
+// GetStatsScope counts one project, or the whole store with "".
+GetStatsScope :: proc(s: ^STORE, project_name: string) -> (Stats, string) {
 	stats: Stats
 	sessions_sql := "SELECT COUNT(*) FROM sessions"
 	if project_name != "" {
@@ -123,7 +123,11 @@ ListProjectNames :: proc(s: ^STORE) -> ([]string, string) {
 	return exact_slice(out), ""
 }
 
-ListProjectsWithStats :: proc(s: ^STORE) -> ([]ProjectStats, string) {
+// ListProjectsWithStats returns every project with its counts. With an org (engram 820c7ba), observation counts are
+// those of that org and only projects with at least one of its observations are listed: sessions and prompts have no
+// org of their own, so they only enrich projects the org selects.
+ListProjectsWithStats :: proc(s: ^STORE, org_arg := "") -> ([]ProjectStats, string) {
+	org := strings.trim_space(org_arg)
 	names, err := ListProjectNames(s)
 	if err != "" {
 		return nil, err
@@ -137,11 +141,18 @@ ListProjectsWithStats :: proc(s: ^STORE) -> ([]ProjectStats, string) {
 	defer delete(sess_count)
 	defer delete(prompt_count)
 
-	collect_counts(s, "SELECT project, COUNT(*) FROM observations WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL GROUP BY project", &obs_count)
+	if org == "" {
+		collect_counts(s, "SELECT project, COUNT(*) FROM observations WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL GROUP BY project", &obs_count)
+	} else {
+		collect_counts(s, "SELECT project, COUNT(*) FROM observations WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL AND org = ? GROUP BY project", &obs_count, org)
+	}
 	collect_counts(s, "SELECT project, COUNT(*) FROM sessions WHERE project IS NOT NULL AND project != '' GROUP BY project", &sess_count)
 	collect_counts(s, "SELECT project, COUNT(*) FROM user_prompts WHERE project IS NOT NULL AND project != '' GROUP BY project", &prompt_count)
 
 	for name in names {
+		if org != "" && obs_count[name] == 0 {
+			continue
+		}
 		ps: ProjectStats
 		ps.name = name
 		ps.observation_count = obs_count[name]
@@ -150,111 +161,6 @@ ListProjectsWithStats :: proc(s: ^STORE) -> ([]ProjectStats, string) {
 		append(&out, ps)
 	}
 	return exact_slice(out), ""
-}
-
-// FormatContext renders the "## Memory from Previous Sessions" markdown block.
-FormatContext :: proc(s: ^STORE, project_name, scope: string, opts: ContextOptions) -> (string, string) {
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-
-	sessions: []SessionSummary
-	prompts: []Prompt
-	pinned: []Observation
-	observations: []Observation
-	err := ""
-
-	if opts.sessions >= 0 {
-		limit := opts.sessions
-		if limit == 0 {
-			limit = 5
-		}
-		sessions, err = RecentSessions(s, project_name, limit)
-		if err != "" {
-			return "", err
-		}
-	}
-	if opts.prompts >= 0 {
-		limit := opts.prompts
-		if limit == 0 {
-			limit = 10
-		}
-		prompts, err = RecentPrompts(s, project_name, limit)
-		if err != "" {
-			return "", err
-		}
-	}
-	if opts.pinned == 0 {
-		pinned, err = PinnedObservations(s, project_name, scope)
-		if err != "" {
-			return "", err
-		}
-	}
-	if opts.observations >= 0 {
-		limit := opts.observations
-		if limit == 0 {
-			limit = s.cfg.max_context_results
-		}
-		observations, err = RecentUnpinnedObservations(s, project_name, scope, limit)
-		if err != "" {
-			return "", err
-		}
-	}
-
-	if len(sessions) == 0 && len(pinned) == 0 && len(observations) == 0 && len(prompts) == 0 {
-		return "", ""
-	}
-
-	strings.write_string(&b, "## Memory from Previous Sessions\n\n")
-	if len(sessions) > 0 {
-		strings.write_string(&b, "### Recent Sessions\n")
-		for sess in sessions {
-			summary := ""
-			if sess.summary != "" {
-				summary = cat(": ", util.TruncateRunes(sess.summary, 200))
-			}
-			fmt.sbprintf(&b, "- **%s** (%s)%s [%d observations]\n", sess.project, sess.started_at, summary, sess.observation_count)
-		}
-		strings.write_string(&b, "\n")
-	}
-	if len(prompts) > 0 {
-		strings.write_string(&b, "### Recent User Prompts\n")
-		for p in prompts {
-			fmt.sbprintf(&b, "- %s: %s\n", p.created_at, util.TruncateRunes(p.content, 200))
-		}
-		strings.write_string(&b, "\n")
-	}
-	if len(pinned) > 0 {
-		strings.write_string(&b, "### Pinned\n")
-		for obs in pinned {
-			write_observation_bullet(&b, obs, opts.compact)
-		}
-		strings.write_string(&b, "\n")
-	}
-	if len(observations) > 0 {
-		strings.write_string(&b, "### Recent Observations\n")
-		for obs in observations {
-			write_observation_bullet(&b, obs, opts.compact)
-		}
-		strings.write_string(&b, "\n")
-	}
-
-	result := strings.clone(strings.to_string(b))
-	delete(sessions)
-	delete(prompts)
-	delete(pinned)
-	delete(observations)
-	if opts.max_bytes > 0 && len(result) > opts.max_bytes {
-		return util.TruncateRunes(result, opts.max_bytes), ""
-	}
-	return result, ""
-}
-
-write_observation_bullet :: proc(b: ^strings.Builder, obs: Observation, compact: bool) {
-	if compact {
-		fmt.sbprintf(b, "- [%s] **%s**\n", obs.type, obs.title)
-	} else {
-		fmt.sbprintf(b, "- [%s] **%s**: %s\n", obs.type, obs.title, util.TruncateRunes(obs.content, 300))
-	}
 }
 
 // SuggestTopicKey mirrors Engram's family heuristic.
@@ -280,10 +186,21 @@ SuggestTopicKey :: proc(typ, title, content: string) -> string {
 	if segment == "" || segment == family {
 		segment = "general"
 	}
-	if len(segment) > 120 - len(family) - 1 {
-		segment = segment[:120 - len(family) - 1]
+	return cat(family, "/", append_unicode_topic_identity(segment, segment_source, 120 - len(family) - 1))
+}
+
+// A segment keeps only ASCII letters and digits, so two sources in another script could end up as the same key: a hash
+// of the source tells them apart (engram appendUnicodeTopicIdentity). An ASCII source keeps its plain segment.
+append_unicode_topic_identity :: proc(segment, source: string, max_len: int) -> string {
+	for r in source {
+		if r <= 0x7f {
+			continue
+		}
+		suffix := cat("-u-", util.Sha256Hex(source)[:12])
+		limit := min(max_len, 100) - len(suffix)
+		return cat(segment[:min(len(segment), limit)], suffix)
 	}
-	return cat(family, "/", segment)
+	return segment
 }
 
 infer_topic_family :: proc(typ, title, content: string) -> string {
@@ -372,12 +289,15 @@ normalize_topic_segment :: proc(s: string) -> string {
 	return out
 }
 
-collect_counts :: proc(s: ^STORE, query: string, target: ^map[string]int) {
+collect_counts :: proc(s: ^STORE, query: string, target: ^map[string]int, binds: ..string) {
 	stmt, qerr := sqlite.prepare(s.db, query)
 	if qerr != "" {
 		return
 	}
 	defer sqlite.finalize(&stmt)
+	for value, i in binds {
+		_ = sqlite.bind_text(&stmt, i + 1, value)
+	}
 	for {
 		has, serr := sqlite.step(&stmt)
 		if serr != "" || !has {

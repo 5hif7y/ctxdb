@@ -4,6 +4,7 @@ package store
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import "../sqlite"
 
 Compatibility_Report :: struct {
@@ -109,4 +110,41 @@ CopyDatabase :: proc(source_dir, destination_dir: string) -> (string, string) {
 	}
 	Close(dst)
 	return fmt.tprintf("database copied to %s", dst_path), ""
+}
+
+// BackupStore writes a compact copy of the store as last committed to backups/ in its data directory and gives its
+// path (engram BackupSQLite). It reads through a connection of its own, so that a caller may hold the write lock.
+BackupStore :: proc(s: ^STORE) -> (string, string) {
+	directory, _ := filepath.join({s.cfg.data_dir, "backups"})
+	if !os.is_dir(directory) {
+		if err := os.make_directory_all(directory); err != nil {
+			return "", cat("cannot create ", directory, ": ", os.error_string(err))
+		}
+	}
+	stamp := Now()
+	digits := strings.builder_make(context.temp_allocator)
+	for c in stamp {
+		switch c {
+		case '0' ..= '9', '.':
+			strings.write_rune(&digits, c)
+		case ' ':
+			strings.write_byte(&digits, 'T')
+		}
+	}
+	path, _ := filepath.join({directory, fmt.tprintf("engram-repair-%sZ.db", strings.to_string(digits))})
+	source, err := sqlite.open_readonly(s.path)
+	if err != "" {
+		return "", cat("backup: ", err)
+	}
+	defer sqlite.close(&source)
+	stmt, perr := sqlite.prepare(&source, "VACUUM INTO ?")
+	if perr != "" {
+		return "", cat("backup: ", perr)
+	}
+	defer sqlite.finalize(&stmt)
+	_ = sqlite.bind_text(&stmt, 1, path)
+	if _, serr := sqlite.step(&stmt); serr != "" {
+		return "", cat("backup: ", serr)
+	}
+	return path, ""
 }

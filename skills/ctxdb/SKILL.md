@@ -125,6 +125,10 @@ Record a relation only when the user asks you to compare or judge memories. Use
 the locked vocabulary: `related`, `compatible`, `scoped`, `conflicts_with`,
 `supersedes`, `not_conflict`.
 
+`mem_save` may answer with `candidates`: memories the new one could contradict,
+kept as pending relations. Leave them pending unless the user wants them
+reviewed; then record one verdict per `judgment_id` with `mem_judge`.
+
 ## Delivery guarantee
 
 Memory operations are internal bookkeeping, never the user-facing answer.

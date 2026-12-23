@@ -9,7 +9,11 @@ import "../util"
 OBS_COLUMNS :: `o.id, ifnull(o.sync_id, ''), o.session_id, o.type, o.title, o.content,
 	ifnull(o.tool_name, ''), ifnull(o.project, ''), o.scope, ifnull(o.topic_key, ''),
 	o.revision_count, o.duplicate_count, ifnull(o.last_seen_at, ''), ifnull(o.review_after, ''),
-	o.pinned, o.created_at, o.updated_at, ifnull(o.deleted_at, ''), ifnull(o.superseded_by_sync_id, '')`
+	o.pinned, o.created_at, o.updated_at, ifnull(o.deleted_at, ''), ifnull(o.superseded_by_sync_id, ''),
+	ifnull(o.org, '')`
+
+// Columns of OBS_COLUMNS: a reader of a further column takes it from here on.
+OBS_COLUMN_COUNT :: 20
 
 review_after_months :: proc(typ: string) -> int {
 	switch strings.to_lower(strings.trim_space(typ)) {
@@ -45,6 +49,7 @@ scan_observation :: proc(stmt: ^sqlite.STMT, offset := 0) -> Observation {
 	o.updated_at = sqlite.column_text(stmt, offset + 16)
 	o.deleted_at = sqlite.column_text(stmt, offset + 17)
 	o.superseded_by_sync_id = sqlite.column_text(stmt, offset + 18)
+	o.org = sqlite.column_text(stmt, offset + 19)
 	return o
 }
 
@@ -58,9 +63,11 @@ bind_nullable :: proc(stmt: ^sqlite.STMT, index: int, value: string) -> string {
 // AddObservation implements topic upserts, exact dedupe, review scheduling,
 // and the optional operation ledger.
 AddObservation :: proc(s: ^STORE, p: AddObservationParams) -> (AddObservationResult, string) {
+	p := p
+	p.org = strings.trim_space(p.org)
 	title := util.StripPrivateTags(p.title)
 	content_stripped := util.StripPrivateTags(p.content)
-	content, _ := util.TruncateContent(content_stripped, s.cfg.max_observation_length)
+	content, truncated := util.TruncateContent(content_stripped, s.cfg.max_observation_length)
 	if strings.trim_space(title) == "" {
 		return {}, ERR_TITLE_REQUIRED
 	}
@@ -72,18 +79,19 @@ AddObservation :: proc(s: ^STORE, p: AddObservationParams) -> (AddObservationRes
 	topic_key := util.NormalizeTopicKey(p.topic_key)
 	norm_hash := util.HashNormalized(content)
 
-	project_name, perr := resolve_write_project(s, p.session_id, p.project)
+	// Over the project as it was asked for: a replay does not depend on who owns the session by then.
+	requested, _ := util.NormalizeProject(p.project)
+	fingerprint := util.ObservationFingerprint(
+		p.session_id, p.type, title, content, p.tool_name,
+		requested, scope, topic_key,
+	)
+	project_name, perr := resolve_write_project(s, p.session_id, requested)
 	if perr != "" {
 		return {}, perr
 	}
 	project_name, _ = util.NormalizeProject(project_name)
 
-	fingerprint := util.ObservationFingerprint(
-		p.session_id, p.type, title, content, p.tool_name,
-		project_name, scope, topic_key,
-	)
-
-	result: AddObservationResult
+	result := AddObservationResult{original_bytes = len(content_stripped), truncated = truncated}
 	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
 		return {}, err
 	}
@@ -148,6 +156,7 @@ add_observation_tx :: proc(
 			WHERE topic_key = ?
 			  AND ifnull(project, '') = ifnull(?, '')
 			  AND scope = ?
+			  AND ifnull(org, '') = ifnull(?, '')
 			  AND deleted_at IS NULL
 			ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
 			LIMIT 1`)
@@ -158,6 +167,7 @@ add_observation_tx :: proc(
 		_ = sqlite.bind_text(&stmt, 1, topic_key)
 		_ = bind_nullable(&stmt, 2, project_name)
 		_ = sqlite.bind_text(&stmt, 3, scope)
+		_ = bind_nullable(&stmt, 4, p.org)
 		has_row, serr := sqlite.step(&stmt)
 		if serr != "" {
 			return serr
@@ -170,9 +180,9 @@ add_observation_tx :: proc(
 			upd, uerr := sqlite.prepare(db, `
 				UPDATE observations
 				SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?,
-				    topic_key = ?, normalized_hash = ?,
+				    org = ?, topic_key = ?, normalized_hash = ?,
 				    revision_count = revision_count + 1,
-				    last_seen_at = datetime('now'), updated_at = datetime('now')
+				    last_seen_at = datetime('now'), updated_at = ?
 				WHERE id = ?`)
 			if uerr != "" {
 				return uerr
@@ -183,9 +193,11 @@ add_observation_tx :: proc(
 			_ = sqlite.bind_text(&upd, 3, title)
 			_ = sqlite.bind_text(&upd, 4, content)
 			_ = bind_nullable(&upd, 5, p.tool_name)
-			_ = sqlite.bind_text(&upd, 6, topic_key)
-			_ = sqlite.bind_text(&upd, 7, norm_hash)
-			_ = sqlite.bind_int(&upd, 8, existing_id)
+			_ = bind_nullable(&upd, 6, p.org)
+			_ = sqlite.bind_text(&upd, 7, topic_key)
+			_ = sqlite.bind_text(&upd, 8, norm_hash)
+			_ = sqlite.bind_text(&upd, 9, Now())
+			_ = sqlite.bind_int(&upd, 10, existing_id)
 			if _, step_err := sqlite.step(&upd); step_err != "" {
 				return step_err
 			}
@@ -201,6 +213,7 @@ add_observation_tx :: proc(
 		WHERE normalized_hash = ?
 		  AND ifnull(project, '') = ifnull(?, '')
 		  AND scope = ?
+		  AND ifnull(org, '') = ifnull(?, '')
 		  AND type = ?
 		  AND title = ?
 		  AND deleted_at IS NULL
@@ -214,9 +227,10 @@ add_observation_tx :: proc(
 	_ = sqlite.bind_text(&dedupe, 1, norm_hash)
 	_ = bind_nullable(&dedupe, 2, project_name)
 	_ = sqlite.bind_text(&dedupe, 3, scope)
-	_ = sqlite.bind_text(&dedupe, 4, p.type)
-	_ = sqlite.bind_text(&dedupe, 5, title)
-	_ = sqlite.bind_text(&dedupe, 6, window)
+	_ = bind_nullable(&dedupe, 4, p.org)
+	_ = sqlite.bind_text(&dedupe, 5, p.type)
+	_ = sqlite.bind_text(&dedupe, 6, title)
+	_ = sqlite.bind_text(&dedupe, 7, window)
 	has_row, serr := sqlite.step(&dedupe)
 	if serr != "" {
 		return serr
@@ -226,13 +240,14 @@ add_observation_tx :: proc(
 		upd, uerr := sqlite.prepare(db, `
 			UPDATE observations
 			SET duplicate_count = duplicate_count + 1,
-			    last_seen_at = datetime('now'), updated_at = datetime('now')
+			    last_seen_at = datetime('now'), updated_at = ?
 			WHERE id = ?`)
 		if uerr != "" {
 			return uerr
 		}
 		defer sqlite.finalize(&upd)
-		_ = sqlite.bind_int(&upd, 1, existing_id)
+		_ = sqlite.bind_text(&upd, 1, Now())
+		_ = sqlite.bind_int(&upd, 2, existing_id)
 		if _, step_err := sqlite.step(&upd); step_err != "" {
 			return step_err
 		}
@@ -244,8 +259,8 @@ add_observation_tx :: proc(
 	ins, ierr := sqlite.prepare(db, `
 		INSERT INTO observations
 		(sync_id, session_id, type, title, content, tool_name, project, scope, topic_key,
-		 normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), datetime('now'))`)
+		 normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at, org)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), ?, ?)`)
 	if ierr != "" {
 		return ierr
 	}
@@ -260,6 +275,8 @@ add_observation_tx :: proc(
 	_ = sqlite.bind_text(&ins, 8, scope)
 	_ = bind_nullable(&ins, 9, topic_key)
 	_ = sqlite.bind_text(&ins, 10, norm_hash)
+	_ = sqlite.bind_text(&ins, 11, Now())
+	_ = bind_nullable(&ins, 12, p.org)
 	if _, step_err := sqlite.step(&ins); step_err != "" {
 		return step_err
 	}
@@ -481,36 +498,122 @@ PinObservation :: proc(s: ^STORE, id: i64, pinned: bool) -> string {
 	return ""
 }
 
-DeleteObservation :: proc(s: ^STORE, id: i64, hard: bool) -> string {
-	_, gerr := GetObservationIncludingDeleted(s, id)
-	if gerr != "" {
-		return gerr
+ERR_EXPECTED_PROJECT_REQUIRED :: "expected_project must be a valid non-empty project name"
+ERR_OBSERVATION_PROJECT_MISMATCH :: "expected_project does not match observation owner"
+
+// ValidateExpectedProject validates an explicit caller-owned assertion of a project, never a default (engram
+// store.ValidateExpectedProject): its normalized name, or ERR_EXPECTED_PROJECT_REQUIRED.
+ValidateExpectedProject :: proc(expected: string) -> (string, string) {
+	project_name, _ := util.NormalizeProject(expected)
+	if project_name == "" {
+		return "", ERR_EXPECTED_PROJECT_REQUIRED
 	}
-	if hard {
-		stmt, err := sqlite.prepare(s.db, "DELETE FROM observations WHERE id = ?")
-		if err != "" {
-			return err
-		}
-		defer sqlite.finalize(&stmt)
-		_ = sqlite.bind_int(&stmt, 1, id)
-		if _, serr := sqlite.step(&stmt); serr != "" {
-			return serr
-		}
-		return ""
+	return project_name, ""
+}
+
+// Whether observation id is owned by expected (normalized), read inside the caller's transaction; deleted rows
+// count only with include_deleted (a hard delete).
+@(private)
+check_observation_owner :: proc(s: ^STORE, id: i64, expected: string, include_deleted: bool) -> string {
+	sql := "SELECT ifnull(project, '') FROM observations WHERE id = ? AND deleted_at IS NULL"
+	if include_deleted {
+		sql = "SELECT ifnull(project, '') FROM observations WHERE id = ?"
 	}
-	stmt, err := sqlite.prepare(s.db, "UPDATE observations SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND deleted_at IS NULL")
+	stmt, err := sqlite.prepare(s.db, sql)
 	if err != "" {
 		return err
 	}
 	defer sqlite.finalize(&stmt)
 	_ = sqlite.bind_int(&stmt, 1, id)
-	if _, serr := sqlite.step(&stmt); serr != "" {
+	has_row, serr := sqlite.step(&stmt)
+	if serr != "" {
 		return serr
+	}
+	if !has_row {
+		return ERR_OBSERVATION_NOT_FOUND
+	}
+	owner, _ := util.NormalizeProject(sqlite.column_text(&stmt, 0))
+	if owner != expected {
+		return ERR_OBSERVATION_PROJECT_MISMATCH
 	}
 	return ""
 }
 
+DeleteObservation :: proc(s: ^STORE, id: i64, hard: bool) -> string {
+	return delete_observation(s, id, hard, nil)
+}
+
+// DeleteObservationForProject asserts ownership before soft or hard deletion in the same transaction (engram).
+DeleteObservationForProject :: proc(s: ^STORE, id: i64, expected: string, hard: bool) -> string {
+	project_name, err := ValidateExpectedProject(expected)
+	if err != "" {
+		return err
+	}
+	return delete_observation(s, id, hard, project_name)
+}
+
+@(private)
+delete_observation :: proc(s: ^STORE, id: i64, hard: bool, expected: Maybe(string)) -> string {
+	obs, gerr := GetObservationIncludingDeleted(s, id)
+	if gerr != "" {
+		return gerr
+	}
+	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
+		return err
+	}
+	if owner, asserted := expected.?; asserted {
+		if cerr := check_observation_owner(s, id, owner, hard); cerr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return cerr
+		}
+	}
+	sql := "UPDATE observations SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL"
+	if hard {
+		sql = "DELETE FROM observations WHERE id = ?"
+	}
+	if hard {
+		if terr := bury(s, "observation", obs.sync_id, obs.session_id, obs.project); terr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return terr
+		}
+	}
+	stmt, err := sqlite.prepare(s.db, sql)
+	if err != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return err
+	}
+	_ = sqlite.bind_int(&stmt, 1, id)
+	if !hard {
+		_ = sqlite.bind_text(&stmt, 2, Now())
+	}
+	_, serr := sqlite.step(&stmt)
+	sqlite.finalize(&stmt)
+	if serr != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return serr
+	}
+	if cerr := sqlite.exec(s.db, "COMMIT"); cerr != "" {
+		_ = sqlite.exec(s.db, "ROLLBACK")
+		return cerr
+	}
+	return ""
+}
+
+// UpdateObservationForProject atomically asserts stored ownership and updates the row (engram).
+UpdateObservationForProject :: proc(s: ^STORE, id: i64, expected: string, p: UpdateObservationParams) -> (Observation, string) {
+	project_name, err := ValidateExpectedProject(expected)
+	if err != "" {
+		return {}, err
+	}
+	return update_observation(s, id, p, project_name)
+}
+
 UpdateObservation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams) -> (Observation, string) {
+	return update_observation(s, id, p, nil)
+}
+
+@(private)
+update_observation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams, expected: Maybe(string)) -> (Observation, string) {
 	obs, gerr := GetObservation(s, id)
 	if gerr != "" {
 		return {}, gerr
@@ -576,6 +679,12 @@ UpdateObservation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams) -> (Ob
 	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
 		return {}, err
 	}
+	if owner, asserted := expected.?; asserted {
+		if cerr := check_observation_owner(s, id, owner, false); cerr != "" {
+			_ = sqlite.exec(s.db, "ROLLBACK")
+			return {}, cerr
+		}
+	}
 	if verr := capture_observation_version(s, s.db, id); verr != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
 		return {}, verr
@@ -583,7 +692,7 @@ UpdateObservation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams) -> (Ob
 	stmt, perr := sqlite.prepare(s.db, `
 		UPDATE observations
 		SET type = ?, title = ?, content = ?, project = ?, scope = ?, topic_key = ?,
-		    normalized_hash = ?, updated_at = datetime('now')
+		    normalized_hash = ?, updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL`)
 	if perr != "" {
 		_ = sqlite.exec(s.db, "ROLLBACK")
@@ -596,7 +705,8 @@ UpdateObservation :: proc(s: ^STORE, id: i64, p: UpdateObservationParams) -> (Ob
 	_ = sqlite.bind_text(&stmt, 5, scope)
 	_ = bind_nullable(&stmt, 6, topic_key)
 	_ = sqlite.bind_text(&stmt, 7, util.HashNormalized(content))
-	_ = sqlite.bind_int(&stmt, 8, id)
+	_ = sqlite.bind_text(&stmt, 8, Now())
+	_ = sqlite.bind_int(&stmt, 9, id)
 	_, serr := sqlite.step(&stmt)
 	sqlite.finalize(&stmt)
 	if serr != "" {
@@ -654,23 +764,24 @@ MarkReviewed :: proc(s: ^STORE, id: i64) -> string {
 	if err != "" {
 		return err
 	}
-	months := review_after_months(obs.type)
-	stmt, perr := sqlite.prepare(s.db, `
-		UPDATE observations
-		SET review_after = CASE WHEN ? > 0 THEN datetime('now', ?) ELSE NULL END,
-		    updated_at = datetime('now')
-		WHERE id = ? AND deleted_at IS NULL`)
-	if perr != "" {
-		return perr
-	}
-	defer sqlite.finalize(&stmt)
-	_ = sqlite.bind_int(&stmt, 1, i64(months))
-	_ = bind_nullable(&stmt, 2, months > 0 ? fmt.tprintf("+%d months", months) : "")
-	_ = sqlite.bind_int(&stmt, 3, id)
-	if _, serr := sqlite.step(&stmt); serr != "" {
-		return serr
-	}
-	return ""
+	return in_tx(s, obs, proc(s: ^STORE, obs: Observation) -> string {
+		months := review_after_months(obs.type)
+		offset: any // NULL gives a NULL date: this type does not come up for review
+		text := fmt.tprintf("+%d months", months)
+		if months > 0 {
+			offset = text
+		}
+		if _, err := query(s, "UPDATE observations SET review_after = datetime('now', ?), updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+			offset, Now(), obs.id); err != "" {
+			return err
+		}
+		if months == 0 && obs.review_after != "" {
+			// A date taken away leaves no trace in the row: the event tells git sync to take it away elsewhere.
+			_, err := query(s, "INSERT INTO review_clear_events (event_key, sync_id) VALUES (?, ?)", util.NewSyncID("review-clear"), obs.sync_id)
+			return err
+		}
+		return ""
+	})
 }
 
 Timeline :: proc(s: ^STORE, observation_id: i64, before_count, after_count: int) -> (TimelineResult, string) {

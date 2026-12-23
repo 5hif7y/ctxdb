@@ -11,15 +11,19 @@ import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
-import "../llm"
+import "../conflicts"
+import "../diagnostic"
+import "../project"
 import "../store"
+import "../util"
 
 cat :: proc(parts: ..string) -> string {
 	return strings.concatenate(parts)
 }
 
-VERSION :: "0.1.0"
+VERSION :: util.VERSION
 DEFAULT_PORT :: 7437
 
 Request :: struct {
@@ -298,21 +302,44 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 	case strings.has_prefix(path, "/observations/") && req.method == "DELETE":
 		id := parse_id(path[14:])
 		hard := query_string(req, "hard") == "true"
-		if err := store.DeleteObservation(s, id, hard); err != "" {
-			return json_error(404, err)
+		err: string
+		if expected, asserted := req.query["expected_project"]; asserted {
+			err = store.DeleteObservationForProject(s, id, expected, hard)
+		} else {
+			err = store.DeleteObservation(s, id, hard)
+		}
+		if err != "" {
+			return json_error(ownership_status(err, 500), err)
 		}
 		return json_ok(struct{ deleted: bool `json:"deleted"` }{deleted = true})
 	case path == "/search" && req.method == "GET":
 		return handle_search(s, req, default_project)
 	case path == "/context" && req.method == "GET":
 		project_name := query_project(s, req, default_project)
-		text, err := store.FormatContext(s, project_name, query_string(req, "scope"), store.context_options_default())
+		text, err := store.FormatContext(s, project_name, query_string(req, "scope"), context_options(req))
 		if err != "" {
 			return json_error(500, err)
 		}
 		return json_ok(struct{ ctx_text: string `json:"context"` }{ctx_text = text})
 	case path == "/timeline" && req.method == "GET":
-		result, err := store.Timeline(s, parse_id(query_string(req, "id")), query_int(req, "before", 5), query_int(req, "after", 5))
+		// engram handleTimeline: observation_id, and the focus must be in the resolved project.
+		raw_id := query_string(req, "observation_id")
+		if raw_id == "" {
+			return json_error(400, "observation_id parameter is required")
+		}
+		observation_id, id_ok := strconv.parse_i64(raw_id)
+		if !id_ok {
+			return json_error(400, "invalid observation_id")
+		}
+		project_name, _ := util.NormalizeProject(query_project(s, req, default_project))
+		focus, ferr := store.GetObservation(s, observation_id)
+		if ferr != "" {
+			return json_error(404, "observation not found")
+		}
+		if project_name != "" && !strings.equal_fold(strings.trim_space(focus.project), project_name) {
+			return json_error(404, "observation not found in resolved project")
+		}
+		result, err := store.Timeline(s, observation_id, query_int(req, "before", 5), query_int(req, "after", 5))
 		if err != "" {
 			return json_error(404, err)
 		}
@@ -370,7 +397,8 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		}
 		return json_ok(stats)
 	case path == "/projects" && req.method == "GET":
-		projects, err := store.ListProjectsWithStats(s)
+		// engram 820c7ba: ?org= (trimmed) scopes the list; blank lists all.
+		projects, err := store.ListProjectsWithStats(s, strings.trim_space(query_string(req, "org")))
 		if err != "" {
 			return json_error(500, err)
 		}
@@ -382,7 +410,11 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		if err != "" {
 			return json_error(422, err)
 		}
-		return json_ok(struct{ project: string `json:"project"` }{project = project_name})
+		// The org of the directory's .engram/config.json, when set, even under a process override (engram a4e8592).
+		return json_ok(struct {
+			project: string `json:"project"`,
+			org:     string `json:"org,omitempty"`,
+		}{project = project_name, org = project.ConfigOrg(cwd)})
 	case path == "/topic-keys/suggest" && req.method == "POST":
 		body: struct {
 			type:    string `json:"type"`,
@@ -408,7 +440,7 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 		}
 		return json_ok(result)
 	case path == "/conflicts" && req.method == "GET":
-		items, err := store.ListRelations(s, query_string(req, "project"), query_string(req, "status"), query_int(req, "limit", 0))
+		items, _, err := store.ListRelations(s, {project = query_string(req, "project"), status = query_string(req, "status"), limit = query_int(req, "limit", 0)})
 		if err != "" {
 			return json_error(500, err)
 		}
@@ -438,26 +470,41 @@ route :: proc(s: ^store.STORE, req: Request, default_project: string) -> Respons
 			semantic:    bool   `json:"semantic"`,
 			runner:      string `json:"runner"`,
 			max_semantic: int   `json:"max_semantic"`,
+			since:       string `json:"since"`,
+			cursor:      i64    `json:"cursor"`,
+			concurrency: int    `json:"concurrency"`,
+			timeout:     int    `json:"timeout_per_call_seconds"`,
+			all:         bool   `json:"all_projects"`,
 		}
-		_ = json.unmarshal_string(req.body, &body)
-		if body.semantic {
-			return handle_semantic_scan(s, body.project, body.limit, body.apply, body.runner, body.max_semantic)
+		if err := json.unmarshal_string(req.body, &body); err != nil {
+			return json_error(400, "invalid JSON body")
 		}
-		result, err := store.ScanProject(s, store.Scan_Options{project = body.project, limit = body.limit, apply = body.apply, max_insert = body.max_insert})
+		if body.project == "" && !body.all {
+			return json_error(400, store.ERR_PROJECT_REQUIRED)
+		}
+		result, err := conflicts.Scan(s, {
+			project = body.project,
+			since = body.since,
+			limit = body.limit,
+			cursor = body.cursor,
+			apply = body.apply,
+			max_insert = body.max_insert,
+			semantic = body.semantic,
+			runner = body.runner,
+			max_semantic = body.max_semantic,
+			concurrency = body.concurrency,
+			timeout = time.Duration(body.timeout) * time.Second,
+		})
 		if err != "" {
 			return json_error(400, err)
 		}
 		return json_ok(result)
 	case path == "/doctor" && req.method == "GET":
-		stats, err := store.GetStats(s)
+		report, err := diagnostic.Run(s, query_string(req, "project"), query_string(req, "check"))
 		if err != "" {
-			return json_error(500, err)
+			return json_error(400, err)
 		}
-		return json_ok(struct {
-			status:   string      `json:"status"`,
-			database: string      `json:"database"`,
-			stats:    store.Stats `json:"stats"`,
-		}{status = "ok", database = store.DBPath(s), stats = stats})
+		return json_ok(report)
 	case:
 		return json_error(404, "not found")
 	}
@@ -506,6 +553,7 @@ handle_add_observation :: proc(s: ^store.STORE, req: Request, default_project: s
 		scope:        string `json:"scope"`,
 		topic_key:    string `json:"topic_key"`,
 		operation_id: string `json:"operation_id"`,
+		org:          string `json:"org"`,
 	}
 	if err := json.unmarshal_string(req.body, &body); err != nil {
 		return json_error(400, "invalid JSON body")
@@ -541,7 +589,7 @@ handle_add_observation :: proc(s: ^store.STORE, req: Request, default_project: s
 	result, err := store.AddObservation(s, store.AddObservationParams{
 		session_id = session_id, type = typ, title = body.title, content = body.content,
 		project = project_name, scope = body.scope, topic_key = body.topic_key,
-		operation_id = body.operation_id,
+		operation_id = body.operation_id, org = body.org,
 	})
 	if err != "" {
 		return json_error(400, err)
@@ -552,38 +600,57 @@ handle_add_observation :: proc(s: ^store.STORE, req: Request, default_project: s
 	}{id = result.id, status = "saved"})
 }
 
+// Only the fields the body has change, an empty string included; ?expected_project= asserts the owner, as in engram.
 handle_update_observation :: proc(s: ^store.STORE, req: Request, id_text: string) -> Response {
 	body: struct {
-		title:     string `json:"title"`,
-		content:   string `json:"content"`,
-		find:      string `json:"find"`,
-		replace:   string `json:"replace"`,
-		type:      string `json:"type"`,
-		scope:     string `json:"scope"`,
-		topic_key: string `json:"topic_key"`,
+		title:     Maybe(string) `json:"title"`,
+		content:   Maybe(string) `json:"content"`,
+		find:      Maybe(string) `json:"find"`,
+		replace:   Maybe(string) `json:"replace"`,
+		type:      Maybe(string) `json:"type"`,
+		scope:     Maybe(string) `json:"scope"`,
+		topic_key: Maybe(string) `json:"topic_key"`,
 	}
 	if err := json.unmarshal_string(req.body, &body); err != nil {
 		return json_error(400, "invalid JSON body")
 	}
-	params: store.UpdateObservationParams
-	if body.title != "" { params.title = body.title }
-	if body.content != "" { params.content = body.content }
-	if body.find != "" { params.find = body.find }
-	if body.replace != "" { params.replace = body.replace }
-	if body.type != "" { params.type = body.type }
-	if body.scope != "" { params.scope = body.scope }
-	if body.topic_key != "" { params.topic_key = body.topic_key }
-	obs, err := store.UpdateObservation(s, parse_id(id_text), params)
+	params := store.UpdateObservationParams{
+		title = body.title, content = body.content, find = body.find, replace = body.replace,
+		type = body.type, scope = body.scope, topic_key = body.topic_key,
+	}
+	obs: store.Observation
+	err: string
+	if expected, asserted := req.query["expected_project"]; asserted {
+		obs, err = store.UpdateObservationForProject(s, parse_id(id_text), expected, params)
+	} else {
+		obs, err = store.UpdateObservation(s, parse_id(id_text), params)
+	}
 	if err != "" {
-		return json_error(400, err)
+		return json_error(ownership_status(err, 400), err)
 	}
 	return json_ok(obs)
+}
+
+// 404 for what is not there, 409 for what is someone else's, and the given status for the rest.
+ownership_status :: proc(err: string, otherwise: int) -> int {
+	switch err {
+	case store.ERR_OBSERVATION_NOT_FOUND:
+		return 404
+	case store.ERR_OBSERVATION_PROJECT_MISMATCH:
+		return 409
+	case store.ERR_EXPECTED_PROJECT_REQUIRED:
+		return 400
+	}
+	return otherwise
 }
 
 handle_search :: proc(s: ^store.STORE, req: Request, default_project: string) -> Response {
 	query := query_string(req, "q")
 	if query == "" {
 		query = query_string(req, "query")
+	}
+	if strings.trim_space(query) == "" {
+		return json_error(400, "q parameter is required")
 	}
 	project_name := query_string(req, "project")
 	if project_name == "" && query_string(req, "all_projects") != "true" {
@@ -600,7 +667,8 @@ handle_search :: proc(s: ^store.STORE, req: Request, default_project: string) ->
 	results, err := store.Search(s, query, store.SearchOptions{
 		type = query_string(req, "type"), project = project_name,
 		scope = query_string(req, "scope"), limit = query_int(req, "limit", 10),
-		match_mode = query_string(req, "match"),
+		match_mode = query_string(req, "match_mode") if query_string(req, "match_mode") != "" else query_string(req, "match"),
+		org = strings.trim_space(query_string(req, "org")), // engram 0efd6ad: blank is no filter
 	})
 	if err != "" {
 		return json_error(400, err)
@@ -684,84 +752,23 @@ handle_add_prompt :: proc(s: ^store.STORE, req: Request, default_project: string
 	return json_created(struct{ id: i64 `json:"id"` }{id = id})
 }
 
-handle_semantic_scan :: proc(s: ^store.STORE, project_name: string, limit: int, apply: bool, runner: string, max_semantic: int) -> Response {
-	pairs, err := store.FindCandidatePairs(s, project_name, limit, 3)
-	if err != "" {
-		return json_error(400, err)
-	}
-	defer delete(pairs)
-	if max_semantic > 0 && len(pairs) > max_semantic {
-		pairs = pairs[:max_semantic]
-	}
-	Semantic_Item :: struct {
-		source_id:  i64    `json:"source_id"`,
-		target_id:  i64    `json:"target_id"`,
-		relation:   string `json:"relation"`,
-		confidence: f64    `json:"confidence"`,
-		reasoning:  string `json:"reasoning"`,
-		model:      string `json:"model"`,
-		applied:    bool   `json:"applied"`,
-		error:      string `json:"error,omitempty"`,
-	}
-	results := make([dynamic]Semantic_Item, 0, len(pairs))
-	defer delete(results)
-	judged := 0
-	for pair in pairs {
-		prompt := llm.BuildPrompt(
-			pair.source_sync_id, pair.source_title, pair.source_content,
-			pair.target_sync_id, pair.target_title, pair.target_content,
-		)
-		verdict, verr := llm.Compare(prompt, runner)
-		item := Semantic_Item{source_id = pair.source_id, target_id = pair.target_id}
-		if verr != "" {
-			item.error = verr
-			append(&results, item)
-			continue
-		}
-		item.relation = verdict.relation
-		item.confidence = verdict.confidence
-		item.reasoning = verdict.reasoning
-		item.model = verdict.model
-		if apply {
-			_, jerr := store.JudgeBySemantic(s, store.Judge_By_Semantic_Params{
-				source_id = pair.source_sync_id, target_id = pair.target_sync_id,
-				relation = verdict.relation, confidence = verdict.confidence,
-				reasoning = verdict.reasoning, model = verdict.model,
-			})
-			if jerr != "" {
-				item.error = jerr
-			} else {
-				item.applied = true
-				judged += 1
-			}
-		}
-		append(&results, item)
-	}
-	return json_ok(struct {
-		project:          string          `json:"project"`,
-		dry_run:          bool            `json:"dry_run"`,
-		candidates_found: int             `json:"candidates_found"`,
-		judged:           int             `json:"judged"`,
-		results:          []Semantic_Item `json:"results"`,
-	}{project = project_name, dry_run = !apply, candidates_found = len(pairs), judged = judged, results = results[:]})
-}
-
 handle_judge :: proc(s: ^store.STORE, req: Request) -> Response {
 	body: struct {
 		judgment_id: string  `json:"judgment_id"`,
 		relation:    string  `json:"relation"`,
 		reason:      string  `json:"reason"`,
 		evidence:    string  `json:"evidence"`,
-		confidence:  f64     `json:"confidence"`,
+		confidence:  Maybe(f64) `json:"confidence"`,
 		session_id:  string  `json:"session_id"`,
 	}
 	if err := json.unmarshal_string(req.body, &body); err != nil {
 		return json_error(400, "invalid JSON body")
 	}
+	confidence, given := body.confidence.?
 	params := store.Judge_Relation_Params{
 		judgment_id = body.judgment_id, relation = body.relation,
-		reason = body.reason, evidence = body.evidence, confidence = body.confidence,
-		has_confidence = body.confidence != 0,
+		reason = body.reason, evidence = body.evidence, confidence = confidence,
+		has_confidence = given,
 		marked_by_actor = "agent", marked_by_kind = "agent", session_id = body.session_id,
 	}
 	rel, err := store.JudgeRelation(s, params)
@@ -807,6 +814,17 @@ query_string :: proc(req: Request, key: string) -> string {
 	v, ok := req.query[key]
 	if !ok { return "" }
 	return v
+}
+
+// The bounded context of GET /context, with engram's parameters: max_bytes, compact, older_history.
+context_options :: proc(req: Request) -> store.ContextOptions {
+	max_bytes := query_int(req, "max_bytes", 0)
+	return {
+		pinned = store.CONTEXT_MAX_PINNED,
+		compact = query_string(req, "compact") == "true",
+		older_history = query_string(req, "older_history") == "true",
+		max_bytes = min(max_bytes, store.CONTEXT_MAX_BYTES) if max_bytes > 0 else store.CONTEXT_DEFAULT_BYTES,
+	}
 }
 
 query_int :: proc(req: Request, key: string, fallback: int) -> int {

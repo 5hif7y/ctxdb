@@ -18,47 +18,28 @@ The project prefers pure Odin:
 
 ## Status
 
-This is an incremental port. The local memory surface is implemented; cloud
-transport, per-agent installers and some legacy migrations remain deferred.
-See [PARITY.md](PARITY.md).
+A local command-line tool over Engram's store: everything of Engram that serves one is here, and
+[PARITY.md](PARITY.md) says what is left out and why (the cloud, the daemon, agent hooks and installers).
 
-Implemented now:
-
-- SQLite schema compatible with Engram's core tables and FTS5 indexes/triggers.
-- Project detection: explicit project, `ENGRAM_PROJECT`, `.engram/config.json`,
-  Git origin remote / repository root, single child repository, directory
-  basename.
-- Sessions, observations, prompts, topic upserts, exact dedupe, review dates,
-  pin/unpin, soft/hard delete, timeline, context rendering, stats, projects.
-- Relations/conflict judgments: FTS candidate scan, `mem_judge`, `mem_compare`,
-  conflict list/show/stats, and project-scoped relation persistence.
-- Semantic conflict scan through an external `claude` or `opencode` CLI
-  (`ENGRAM_AGENT_CLI`), with the locked Engram relation prompt.
-- Interactive terminal UI (`tui`) for dashboard, search, recent observations,
-  detail/timeline, sessions and session detail.
-- Portable Agent Skills memory protocol and a `setup` command that prints MCP
-  snippets for most hosts and installs the skill; `setup pi` writes Pi's user
-  MCP config and skill.
-- Consolidation: preview/confirm merge with provenance footer and fingerprint.
-- Passive capture: Key Learnings / Aprendizajes extraction.
-- Atomic session finalization with a durable local retry journal.
-- Local JSON export/import, git-style gzipped sync chunks with a manifest,
-  and incremental Obsidian markdown export with session/topic hubs, graph
-  configuration and an optional polling watch mode.
-- Local HTTP JSON API (`serve`) over the same store.
-- CLI: `save`, `search`, `get`, `context`, `timeline`, `stats`, `projects`,
-  `delete`, `session`, `prompt`, `export`, `import`, `conflicts`,
-  `obsidian-export`, `sync`, `compatibility`, `migrate-copy`, `init`,
-  `doctor`, `tui`, `setup`, `serve`, `mcp`.
-- MCP stdio: `initialize`, `tools/list`, `tools/call`, and 27 memory tools.
-
-Deferred (see PARITY.md): cloud transport/autosync and its Postgres backend,
-full per-agent installers, TUI cloud/setup screens, some `doctor` repair
-operations, and some legacy migration branches.
+- The same SQLite schema, FTS5 indexes, schema version and migration lock as Engram; stores of older versions are
+  upgraded in place.
+- Project detection: explicit project, `ENGRAM_PROJECT`, `.engram/config.json`, Git origin remote / repository root
+  (linked worktrees are their main checkout), single child repository, directory basename.
+- Sessions, observations, prompts, topic upserts, exact dedupe, review dates, pin/unpin, soft/hard delete, earlier
+  versions, timeline, bounded context, stats, project curation.
+- Conflicts: candidates at each save, paged scans, verdicts by hand, by an agent, or by an external `claude` or
+  `opencode` CLI with Engram's prompt; search shows what supersedes or contradicts each result.
+- `doctor`: read-only checks with evidence, and repairs that can be planned first and back the store up.
+- Local JSON export/import, incremental Git sync in Engram's chunk format, and incremental Obsidian export with
+  session/topic hubs, graph configuration and an optional polling watch mode.
+- Interactive terminal UI (`tui`), local HTTP JSON API (`serve`) and MCP stdio server (`mcp`, 27 memory tools) over
+  the same store.
+- Portable Agent Skills memory protocol and a `setup` command that prints MCP snippets for most hosts; `setup pi`
+  writes Pi's user MCP config and skill.
 
 ## Requirements
 
-- Odin `dev-2026-10` or compatible.
+- Odin `dev-2026-12` or newer (`core:compress/deflate`).
 - System SQLite 3 with FTS5 and the `trigram` tokenizer. On Debian/Ubuntu:
 
   ```sh
@@ -71,6 +52,9 @@ operations, and some legacy migration branches.
   sqlite3 :memory: "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram');"
   ```
 
+On Windows, the SQLite the system ships (`System32\winsqlite3.dll`, 3.43 on Windows 10 22H2, with FTS5 and
+`trigram`) through `winsqlite3.lib` of the Windows SDK: nothing to install beyond the SDK.
+
 ## Build
 
 ```sh
@@ -78,11 +62,8 @@ make build
 ./ctxdb version
 ```
 
-or directly:
-
-```sh
-odin build . -out:ctxdb
-```
+or directly, `odin build . -out:ctxdb` (`-out:ctxdb.exe` on Windows, where an agent CLI is found by `PATHEXT`, as Go's
+`exec.LookPath` does, and Ctrl+Break stops `obsidian-export --watch`).
 
 ## Use
 
@@ -93,25 +74,36 @@ absolute path.
 ```sh
 export ENGRAM_DATA_DIR="$HOME/.engram"
 
-./ctxdb init my-project
-./ctxdb save "JWT auth middleware" "**What**: ..." --type architecture --topic architecture/auth
-./ctxdb search "auth"
-./ctxdb context
-./ctxdb timeline 1
-./ctxdb stats
-./ctxdb projects list
-./ctxdb export backup.json --all
-./ctxdb import backup.json
-./ctxdb obsidian-export --vault ~/vault --all
-./ctxdb obsidian-export --vault ~/vault --all --watch --interval 10m
-./ctxdb conflicts scan --project my-project --apply
-./ctxdb sync --all              # write .engram/chunks/*.jsonl.gz + manifest
-./ctxdb sync --status
-./ctxdb serve 7437
+ctxdb init my-project                    # names this directory's project, in .engram/config.json
+ctxdb projects current                   # which project a command here works on, and why
+ctxdb save "JWT auth middleware" "**What**: ..." --type architecture --topic architecture/auth
+ctxdb search "auth" --compact
+ctxdb get 1 --history                    # with its earlier versions
+ctxdb context --max-bytes 4000 --older-history
+ctxdb timeline 1
+ctxdb conflicts scan --apply             # a page of 100; --cursor goes on from where it says
+ctxdb conflicts list
+ctxdb doctor
+ctxdb doctor repair --project my-project --check session_project_directory_mismatch --dry-run
+ctxdb projects merge --from My_Project --to my-project --dry-run
+ctxdb export backup.json --all
+ctxdb import backup.json
+ctxdb obsidian-export --vault ~/vault --all --watch --interval 10m
+ctxdb sync                               # what is new, as a chunk in .engram/ to commit
+ctxdb sync --import                      # what others committed
+ctxdb serve 7437
 ```
 
+A command works on the project of the current directory; `--project NAME` or `--all` say otherwise. `--help` after a
+command prints its arguments, and an unknown one is an error. Most commands print text, and JSON with `--json`. The exit
+code is 0 when it worked, 1 when it did not, or when the doctor finds something blocked.
+
+`sync` leaves prompts out unless `--include-prompts` says so, and a project's chunk has no personal memories. What is
+committed stays in Git's history: review `.engram/` first.
+
 Semantic scan requires one of the external agent CLIs already installed and
-authenticated. Selection uses `--runner` or `ENGRAM_AGENT_CLI`:
+authenticated, and spends calls of its account: it asks first, unless `--yes`. Selection uses `--runner` or
+`ENGRAM_AGENT_CLI`:
 
 ```sh
 ENGRAM_AGENT_CLI=claude ./ctxdb conflicts scan --semantic --project my-project --apply
@@ -159,38 +151,42 @@ Example request:
 make test
 ```
 
-`scripts/smoke.py` drives the built binary as a black box and asserts CLI,
-MCP, HTTP, sync, export/import, semantic scan, consolidation, passive capture,
-finalization, setup/skill, Obsidian one-shot and watch, and delete behavior.
-`scripts/tui_smoke.py` drives the TUI through a PTY. Both use only Python's
-standard library.
+`scripts/smoke.py` and `scripts/parity_smoke.py` drive the built binary as a black box over temporary stores, the second
+one function per subject (`--only NAME` runs some of them). `scripts/tui_smoke.py` drives the TUI through a terminal of
+its own, a pty or a Windows pseudoconsole. They use only Python's standard library, and `git` for real worktrees.
 
 ## Layout
 
 ```text
-main.odin              CLI entry point and command dispatch
-project/detect.odin    project identity resolution (Git config read directly)
-store/                 SQLite schema, sessions, observations, search, prompts,
-                       relations, consolidation, export/import, maintenance
+main.odin              entry point, command table and project resolution
+cli_args.odin          the arguments of a command
+cmd_*.odin             the commands: memory, projects, conflicts, data, system
+project/detect.odin    project identity resolution (Git metadata read directly)
+store/                 SQLite schema and migrations, sessions, observations, search, context, prompts,
+                       relations and scans, consolidation, export/import, maintenance
 sqlite/                minimal SQLite3 bindings and statement wrapper
+diagnostic/            the doctor's checks and repairs
+conflicts/             the conflict scan, with or without an agent CLI
+llm/                   external agent CLI semantic runner
+sync/                  incremental Git chunks
 mcp/                   stdio MCP server and tool contract
 server/                local HTTP JSON API over core:net
 obsidian/              incremental markdown vault exporter + hubs/graph/watch
-llm/                   external agent CLI semantic runner
-tui/                   interactive ANSI terminal UI with termios raw mode
+tui/                   interactive ANSI terminal UI
 setup/                 MCP snippets, portable skill, Pi config installer
 skills/ctxdb/          portable Agent Skills memory protocol
-util/                  normalization, redaction, hashing, truncation
-scripts/smoke.py       auxiliary black-box test (not embedded)
-scripts/tui_smoke.py   auxiliary PTY smoke test (not embedded)
+util/                  normalization (NFC tables generated by scripts/gen_nfc.py), redaction, hashing, times
+scripts/               auxiliary tests and the table generator (not embedded)
 ```
 
 ## Design notes
 
 - **One writer path:** the store opens one SQLite connection per process and
   serializes writes with `BEGIN IMMEDIATE`. FTS triggers mirror the Go schema.
-- **Compatibility:** `migrate()` creates missing tables/indexes and adds missing
-  core columns to older stores. It does not drop data.
+- **Compatibility:** every open takes `.migrate.lock`, creates what is missing and
+  stamps `PRAGMA user_version`; the first one over an old or large store also builds
+  indexes and can take some seconds. It does not drop data. A store of a newer
+  schema version is used as it is.
 - **Redaction:** `<private>...</private>` content is replaced by `[REDACTED]`
   before persistence, as in Engram.
 - **Replay safety:** `mem_save` accepts an optional `operation_id`; the
@@ -199,10 +195,11 @@ scripts/tui_smoke.py   auxiliary PTY smoke test (not embedded)
 - **HTTP server:** `serve` binds `127.0.0.1` by default and exposes the local
   JSON route subset used by CLI/MCP integrations. It is a local API, not the
   cloud sync transport.
-- **TUI:** ANSI rendering and termios raw mode are implemented directly in
-  Odin. It targets Linux terminals and polls terminal size on each frame.
+- **TUI:** ANSI rendering, termios raw mode and Windows console events are
+  implemented directly in Odin.
 - **Semantic LLM:** the runner shells out to `claude` or `opencode`; no model
-  SDK or HTTP/TLS client is embedded. Timeouts are delegated to the agent CLI.
+  SDK or HTTP/TLS client is embedded. Each call has a timeout, after which the CLI
+  is ended with what it started.
 - **Agent setup:** print-only by design for most hosts. The portable skill is
   the agnostic layer; each host owns its MCP registration. `setup pi` is the
   deliberate exception: it writes Pi's user MCP file and skill, preserving
@@ -211,9 +208,5 @@ scripts/tui_smoke.py   auxiliary PTY smoke test (not embedded)
   replacement and `SIGINT`/`SIGTERM` shutdown on POSIX. `--force` and graph
   config apply only to the first cycle. Run one exporter per vault; scoped
   exports cannot retire notes for rows outside their snapshot.
-- **Known limitation:** Unicode NFC normalization for project names is not
-  implemented in this port (Odin's standard library does not provide Unicode
-  normalization tables). ASCII case folding, trimming, and separator collapsing
-  behave like Engram.
 - **Git identity:** `.git/config` and `.git` worktree files are parsed directly
   instead of spawning `git`, keeping identity resolution dependency-free.

@@ -2,6 +2,7 @@
 package store
 
 import "core:encoding/json"
+import "core:strconv"
 import "../sqlite"
 import "../util"
 
@@ -18,6 +19,9 @@ Backup_Observation :: struct {
 	tool_name:             string `json:"tool_name,omitempty"`,
 	project:               string `json:"project,omitempty"`,
 	scope:                 string `json:"scope"`,
+	// engram #776: absent (nil) in a backup from before org existed, which keeps the stored org on import; a value,
+	// even "", wins.
+	org:                   Maybe(string) `json:"org,omitempty"`,
 	topic_key:             string `json:"topic_key,omitempty"`,
 	revision_count:        int    `json:"revision_count"`,
 	duplicate_count:       int    `json:"duplicate_count"`,
@@ -38,23 +42,34 @@ Prompt_Tombstone :: struct {
 	deleted_at:      string `json:"deleted_at"`,
 }
 
+// A relation as engram backs it up: known by its sync id, its number left behind, and a confidence of 0 told from none.
+Backup_Relation :: struct {
+	sync_id:                        string     `json:"sync_id"`,
+	source_id:                      string     `json:"source_id"`,
+	target_id:                      string     `json:"target_id"`,
+	relation:                       string     `json:"relation"`,
+	reason:                         string     `json:"reason,omitempty"`,
+	evidence:                       string     `json:"evidence,omitempty"`,
+	confidence:                     Maybe(f64) `json:"confidence,omitempty"`,
+	judgment_status:                string     `json:"judgment_status"`,
+	marked_by_actor:                string     `json:"marked_by_actor,omitempty"`,
+	marked_by_kind:                 string     `json:"marked_by_kind,omitempty"`,
+	marked_by_model:                string     `json:"marked_by_model,omitempty"`,
+	session_id:                     string     `json:"session_id,omitempty"`,
+	superseded_at:                  string     `json:"superseded_at,omitempty"`,
+	superseded_by_relation_sync_id: string     `json:"superseded_by_relation_sync_id,omitempty"`,
+	created_at:                     string     `json:"created_at"`,
+	updated_at:                     string     `json:"updated_at"`,
+}
+
 Export_Data :: struct {
 	version:           string               `json:"version"`,
 	exported_at:       string               `json:"exported_at"`,
 	sessions:          []Session            `json:"sessions"`,
 	observations:      []Backup_Observation `json:"observations"`,
 	prompts:           []Prompt             `json:"prompts"`,
-	relations:         []Relation           `json:"relations,omitempty"`,
+	relations:         []Backup_Relation    `json:"relations,omitempty"`,
 	prompt_tombstones: []Prompt_Tombstone   `json:"prompt_tombstones,omitempty"`,
-}
-
-Import_Result :: struct {
-	sessions_imported:          int `json:"sessions_imported"`,
-	observations_imported:      int `json:"observations_imported"`,
-	observations_updated:       int `json:"observations_updated"`,
-	observations_skipped_stale: int `json:"observations_skipped_stale"`,
-	prompts_imported:           int `json:"prompts_imported"`,
-	relations_imported:         int `json:"relations_imported"`,
 }
 
 backup_observation :: proc(obs: Observation) -> Backup_Observation {
@@ -68,6 +83,7 @@ backup_observation :: proc(obs: Observation) -> Backup_Observation {
 		tool_name = obs.tool_name,
 		project = obs.project,
 		scope = obs.scope,
+		org = obs.org if obs.org != "" else nil,
 		topic_key = obs.topic_key,
 		revision_count = obs.revision_count,
 		duplicate_count = obs.duplicate_count,
@@ -85,7 +101,7 @@ Export :: proc(s: ^STORE, project_arg: string) -> (Export_Data, string) {
 	project_name, _ := util.NormalizeProject(project_arg)
 	data := Export_Data{
 		version = EXPORT_VERSION,
-		exported_at = Now(s.db),
+		exported_at = Now(),
 	}
 
 	session_sql := "SELECT id, ifnull(project,''), ifnull(ownership_mode,''), directory, started_at, ifnull(ended_at,''), ifnull(summary,'') FROM sessions"
@@ -197,60 +213,26 @@ Export :: proc(s: ^STORE, project_arg: string) -> (Export_Data, string) {
 	sqlite.finalize(&stmt)
 	data.prompts = exact_slice(prompts)
 
-	rel_sql := `
-		SELECT r.id, r.sync_id, ifnull(r.source_id,''), ifnull(r.target_id,''), r.relation,
-		       ifnull(r.reason,''), ifnull(r.evidence,''), ifnull(r.confidence, 0),
-		       r.judgment_status, ifnull(r.marked_by_actor,''), ifnull(r.marked_by_kind,''),
-		       ifnull(r.marked_by_model,''), ifnull(r.session_id,''), ifnull(r.superseded_at,''),
-		       ifnull(ss.sync_id,''), r.created_at, r.updated_at
+	rows, rerr := query(s, `
+		SELECT r.sync_id, ifnull(r.source_id, ''), ifnull(r.target_id, ''), r.relation, ifnull(r.reason, ''), ifnull(r.evidence, ''),
+		       r.confidence IS NOT NULL, ifnull(r.confidence, 0), r.judgment_status, ifnull(r.marked_by_actor, ''), ifnull(r.marked_by_kind, ''),
+		       ifnull(r.marked_by_model, ''), ifnull(r.session_id, ''), ifnull(r.superseded_at, ''), ifnull(ss.sync_id, ''), r.created_at, r.updated_at
 		FROM memory_relations r
-		LEFT JOIN memory_relations ss ON ss.id = r.superseded_by_relation_id`
-	if project_name != "" {
-		rel_sql = cat(rel_sql, ` WHERE r.source_id IN (SELECT sync_id FROM observations WHERE project = ?)
-			AND r.target_id IN (SELECT sync_id FROM observations WHERE project = ?)`)
+		LEFT JOIN memory_relations ss ON ss.id = r.superseded_by_relation_id
+		WHERE ?1 = '' OR (r.source_id IN (SELECT sync_id FROM observations WHERE project = ?1)
+			AND r.target_id IN (SELECT sync_id FROM observations WHERE project = ?1))
+		ORDER BY r.created_at, r.sync_id`, project_name)
+	if rerr != "" {
+		return data, rerr
 	}
-	rel_sql = cat(rel_sql, " ORDER BY r.created_at, r.sync_id")
-	stmt, err = sqlite.prepare(s.db, rel_sql)
-	if err != "" {
-		return data, err
-	}
-	if project_name != "" {
-		_ = sqlite.bind_text(&stmt, 1, project_name)
-		_ = sqlite.bind_text(&stmt, 2, project_name)
-	}
-	relations := make([dynamic]Relation)
-	for {
-		has, serr := sqlite.step(&stmt)
-		if serr != "" {
-			sqlite.finalize(&stmt)
-			delete(relations)
-			return data, serr
+	data.relations = make([]Backup_Relation, len(rows))
+	for r, i in rows {
+		confidence: Maybe(f64)
+		if r[6] == "1" {
+			confidence = strconv.parse_f64(r[7]) or_else 0
 		}
-		if !has {
-			break
-		}
-		rel: Relation
-		rel.id = sqlite.column_int(&stmt, 0)
-		rel.sync_id = sqlite.column_text(&stmt, 1)
-		rel.source_id = sqlite.column_text(&stmt, 2)
-		rel.target_id = sqlite.column_text(&stmt, 3)
-		rel.relation = sqlite.column_text(&stmt, 4)
-		rel.reason = sqlite.column_text(&stmt, 5)
-		rel.evidence = sqlite.column_text(&stmt, 6)
-		rel.confidence = sqlite.column_double(&stmt, 7)
-		rel.judgment_status = sqlite.column_text(&stmt, 8)
-		rel.marked_by_actor = sqlite.column_text(&stmt, 9)
-		rel.marked_by_kind = sqlite.column_text(&stmt, 10)
-		rel.marked_by_model = sqlite.column_text(&stmt, 11)
-		rel.session_id = sqlite.column_text(&stmt, 12)
-		rel.superseded_at = sqlite.column_text(&stmt, 13)
-		rel.superseded_by_sync_id = sqlite.column_text(&stmt, 14)
-		rel.created_at = sqlite.column_text(&stmt, 15)
-		rel.updated_at = sqlite.column_text(&stmt, 16)
-		append(&relations, rel)
+		data.relations[i] = {r[0], r[1], r[2], r[3], r[4], r[5], confidence, r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16]}
 	}
-	sqlite.finalize(&stmt)
-	data.relations = exact_slice(relations)
 
 	stmt, err = sqlite.prepare(s.db, "SELECT sync_id, ifnull(session_id,''), ifnull(project,''), ifnull(source_inbox_id,''), deleted_at FROM prompt_tombstones ORDER BY sync_id")
 	if err == "" {
@@ -272,223 +254,6 @@ Export :: proc(s: ^STORE, project_arg: string) -> (Export_Data, string) {
 		data.prompt_tombstones = exact_slice(tombstones)
 	}
 	return data, ""
-}
-
-Import :: proc(s: ^STORE, data: Export_Data) -> (Import_Result, string) {
-	result: Import_Result
-	if data.version != "" && data.version != LEGACY_EXPORT_VERSION && data.version != EXPORT_VERSION {
-		return result, cat("unsupported export version ", data.version)
-	}
-	if err := sqlite.exec(s.db, "BEGIN IMMEDIATE"); err != "" {
-		return result, err
-	}
-	for sess in data.sessions {
-		ins, ierr := sqlite.prepare(s.db, `
-			INSERT OR IGNORE INTO sessions (id, project, ownership_mode, directory, started_at, ended_at, summary)
-			VALUES (?, ?, coalesce(?, 'shared'), ?, ?, ?, ?)`)
-		if ierr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, ierr
-		}
-		_ = sqlite.bind_text(&ins, 1, sess.id)
-		_ = sqlite.bind_text(&ins, 2, sess.project)
-		_ = bind_nullable(&ins, 3, sess.ownership_mode)
-		_ = sqlite.bind_text(&ins, 4, sess.directory)
-		_ = sqlite.bind_text(&ins, 5, sess.started_at)
-		_ = bind_nullable(&ins, 6, sess.ended_at)
-		_ = bind_nullable(&ins, 7, sess.summary)
-		_, serr := sqlite.step(&ins)
-		sqlite.finalize(&ins)
-		if serr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, serr
-		}
-		if sqlite.changes(s.db) > 0 {
-			result.sessions_imported += 1
-		}
-	}
-
-	for obs in data.observations {
-		sync_id := obs.sync_id
-		if sync_id == "" {
-			sync_id = util.NewSyncID("obs")
-		}
-		existing, gerr := GetObservationBySyncIDIncludingDeleted(s, sync_id)
-		if gerr == "" {
-			incoming := obs.updated_at
-			current := existing.updated_at
-			if incoming == "" || current == "" || incoming <= current {
-				result.observations_skipped_stale += 1
-				continue
-			}
-			upd, uerr := sqlite.prepare(s.db, `
-				UPDATE observations
-				SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?,
-				    project = ?, scope = ?, topic_key = ?, normalized_hash = ?,
-				    revision_count = ?, duplicate_count = ?, last_seen_at = ?,
-				    review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ?,
-				    superseded_by_sync_id = ?
-				WHERE id = ?`)
-			if uerr != "" {
-				_ = sqlite.exec(s.db, "ROLLBACK")
-				return result, uerr
-			}
-			_ = sqlite.bind_text(&upd, 1, obs.session_id)
-			_ = sqlite.bind_text(&upd, 2, obs.type)
-			_ = sqlite.bind_text(&upd, 3, obs.title)
-			_ = sqlite.bind_text(&upd, 4, obs.content)
-			_ = bind_nullable(&upd, 5, obs.tool_name)
-			_ = bind_nullable(&upd, 6, obs.project)
-			_ = sqlite.bind_text(&upd, 7, util.NormalizeScope(obs.scope))
-			_ = bind_nullable(&upd, 8, util.NormalizeTopicKey(obs.topic_key))
-			_ = sqlite.bind_text(&upd, 9, util.HashNormalized(obs.content))
-			_ = sqlite.bind_int(&upd, 10, i64(obs.revision_count))
-			_ = sqlite.bind_int(&upd, 11, i64(obs.duplicate_count))
-			_ = bind_nullable(&upd, 12, obs.last_seen_at)
-			_ = bind_nullable(&upd, 13, obs.review_after)
-			_ = sqlite.bind_int(&upd, 14, obs.pinned ? 1 : 0)
-			_ = sqlite.bind_text(&upd, 15, obs.created_at)
-			_ = sqlite.bind_text(&upd, 16, obs.updated_at)
-			_ = bind_nullable(&upd, 17, obs.deleted_at)
-			_ = bind_nullable(&upd, 18, obs.superseded_by_sync_id)
-			_ = sqlite.bind_int(&upd, 19, existing.id)
-			_, ude := sqlite.step(&upd)
-			sqlite.finalize(&upd)
-			if ude != "" {
-				_ = sqlite.exec(s.db, "ROLLBACK")
-				return result, ude
-			}
-			result.observations_updated += 1
-			continue
-		}
-		ins, ierr := sqlite.prepare(s.db, `
-			INSERT INTO observations
-				(sync_id, session_id, type, title, content, tool_name, project, scope, topic_key,
-				 normalized_hash, revision_count, duplicate_count, last_seen_at, review_after,
-				 pinned, created_at, updated_at, deleted_at, superseded_by_sync_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-		if ierr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, ierr
-		}
-		_ = sqlite.bind_text(&ins, 1, sync_id)
-		_ = sqlite.bind_text(&ins, 2, obs.session_id)
-		_ = sqlite.bind_text(&ins, 3, obs.type)
-		_ = sqlite.bind_text(&ins, 4, obs.title)
-		_ = sqlite.bind_text(&ins, 5, obs.content)
-		_ = bind_nullable(&ins, 6, obs.tool_name)
-		_ = bind_nullable(&ins, 7, obs.project)
-		_ = sqlite.bind_text(&ins, 8, util.NormalizeScope(obs.scope))
-		_ = bind_nullable(&ins, 9, util.NormalizeTopicKey(obs.topic_key))
-		_ = sqlite.bind_text(&ins, 10, util.HashNormalized(obs.content))
-		_ = sqlite.bind_int(&ins, 11, i64(max(1, obs.revision_count)))
-		_ = sqlite.bind_int(&ins, 12, i64(max(1, obs.duplicate_count)))
-		_ = bind_nullable(&ins, 13, obs.last_seen_at)
-		_ = bind_nullable(&ins, 14, obs.review_after)
-		_ = sqlite.bind_int(&ins, 15, obs.pinned ? 1 : 0)
-		_ = sqlite.bind_text(&ins, 16, obs.created_at)
-		_ = sqlite.bind_text(&ins, 17, obs.updated_at)
-		_ = bind_nullable(&ins, 18, obs.deleted_at)
-		_ = bind_nullable(&ins, 19, obs.superseded_by_sync_id)
-		_, serr := sqlite.step(&ins)
-		sqlite.finalize(&ins)
-		if serr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, serr
-		}
-		result.observations_imported += 1
-	}
-
-	for p in data.prompts {
-		sync_id := p.sync_id
-		if sync_id == "" {
-			sync_id = util.NewSyncID("prompt")
-		}
-		ins, ierr := sqlite.prepare(s.db, `
-			INSERT INTO user_prompts (sync_id, session_id, content, project, created_at, source_inbox_id)
-			SELECT ?, ?, ?, ?, ?, ?
-			WHERE NOT EXISTS (SELECT 1 FROM user_prompts WHERE sync_id = ?)`)
-		if ierr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, ierr
-		}
-		_ = sqlite.bind_text(&ins, 1, sync_id)
-		_ = sqlite.bind_text(&ins, 2, p.session_id)
-		_ = sqlite.bind_text(&ins, 3, p.content)
-		_ = bind_nullable(&ins, 4, p.project)
-		_ = sqlite.bind_text(&ins, 5, p.created_at)
-		_ = bind_nullable(&ins, 6, p.source_inbox_id)
-		_ = sqlite.bind_text(&ins, 7, sync_id)
-		_, serr := sqlite.step(&ins)
-		sqlite.finalize(&ins)
-		if serr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, serr
-		}
-		if sqlite.changes(s.db) > 0 {
-			result.prompts_imported += 1
-		}
-	}
-
-	for rel in data.relations {
-		ins, ierr := sqlite.prepare(s.db, `
-			INSERT OR IGNORE INTO memory_relations
-				(sync_id, source_id, target_id, relation, reason, evidence, confidence,
-				 judgment_status, marked_by_actor, marked_by_kind, marked_by_model,
-				 session_id, superseded_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-		if ierr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, ierr
-		}
-		_ = sqlite.bind_text(&ins, 1, rel.sync_id)
-		_ = bind_nullable(&ins, 2, rel.source_id)
-		_ = bind_nullable(&ins, 3, rel.target_id)
-		_ = sqlite.bind_text(&ins, 4, rel.relation)
-		_ = bind_nullable(&ins, 5, rel.reason)
-		_ = bind_nullable(&ins, 6, rel.evidence)
-		_ = sqlite.bind_double(&ins, 7, rel.confidence)
-		_ = sqlite.bind_text(&ins, 8, rel.judgment_status)
-		_ = bind_nullable(&ins, 9, rel.marked_by_actor)
-		_ = bind_nullable(&ins, 10, rel.marked_by_kind)
-		_ = bind_nullable(&ins, 11, rel.marked_by_model)
-		_ = bind_nullable(&ins, 12, rel.session_id)
-		_ = bind_nullable(&ins, 13, rel.superseded_at)
-		_ = sqlite.bind_text(&ins, 14, rel.created_at)
-		_ = sqlite.bind_text(&ins, 15, rel.updated_at)
-		_, serr := sqlite.step(&ins)
-		sqlite.finalize(&ins)
-		if serr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, serr
-		}
-		if sqlite.changes(s.db) > 0 {
-			result.relations_imported += 1
-		}
-	}
-
-	for t in data.prompt_tombstones {
-		ins, ierr := sqlite.prepare(s.db, `
-			INSERT OR IGNORE INTO prompt_tombstones (sync_id, session_id, project, source_inbox_id, deleted_at)
-			VALUES (?, ?, ?, ?, ?)`)
-		if ierr != "" {
-			_ = sqlite.exec(s.db, "ROLLBACK")
-			return result, ierr
-		}
-		_ = sqlite.bind_text(&ins, 1, t.sync_id)
-		_ = bind_nullable(&ins, 2, t.session_id)
-		_ = bind_nullable(&ins, 3, t.project)
-		_ = bind_nullable(&ins, 4, t.source_inbox_id)
-		_ = sqlite.bind_text(&ins, 5, t.deleted_at)
-		_, _ = sqlite.step(&ins)
-		sqlite.finalize(&ins)
-	}
-
-	if err := sqlite.exec(s.db, "COMMIT"); err != "" {
-		_ = sqlite.exec(s.db, "ROLLBACK")
-		return result, err
-	}
-	return result, ""
 }
 
 GetObservationBySyncIDIncludingDeleted :: proc(s: ^STORE, sync_id: string) -> (Observation, string) {

@@ -5,24 +5,24 @@ import "core:crypto"
 import "core:crypto/sha2"
 import "core:encoding/endian"
 import "core:encoding/hex"
+import "core:fmt"
 import "core:strings"
 import "core:unicode/utf8"
+
+// ctxdb's version, in the CLI, the MCP handshake and the HTTP API.
+VERSION :: "0.2.0"
 
 cat :: proc(parts: ..string) -> string {
 	return strings.concatenate(parts)
 }
 
-// NormalizeProject applies Engram's canonical project-name normalization:
-// trim, Unicode lowercase, collapse consecutive '-' and '_'.
-//
-// NFC normalization is intentionally not implemented in phase 1 (Odin's
-// standard library does not ship Unicode normalization tables). The function
-// still handles the common ASCII cases and preserves non-ASCII code points.
+// NormalizeProject applies Engram's canonical project-name normalization (CanonicalizeProjectName): NFC, lowercase,
+// trim, NFC again, and single '-' and '_'.
 NormalizeProject :: proc(project: string) -> (normalized: string, warning: string) {
 	if project == "" {
 		return "", ""
 	}
-	n := strings.to_lower(strings.trim_space(project))
+	n := NFC(strings.trim_space(strings.to_lower(NFC(project))))
 	for strings.contains(n, "--") {
 		n, _ = strings.replace_all(n, "--", "-")
 	}
@@ -33,6 +33,25 @@ NormalizeProject :: proc(project: string) -> (normalized: string, warning: strin
 		return n, ""
 	}
 	return n, cat("project name normalized: ", project, " -> ", n)
+}
+
+// ValidateProjectName is engram's normalizeProjectName: the canonical form of a name someone gave, or why it is not
+// one: blank, a path, or with control characters.
+ValidateProjectName :: proc(name: string) -> (normalized: string, reason: string) {
+	trimmed := strings.trim_space(name)
+	if trimmed == "" {
+		return "", "project is required"
+	}
+	if strings.contains_any(trimmed, `/\`) {
+		return "", "project must be a name, not a path"
+	}
+	for r in trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", "project contains control characters"
+		}
+	}
+	normalized, _ = NormalizeProject(trimmed)
+	return normalized, ""
 }
 
 NormalizeScope :: proc(scope: string) -> string {
@@ -128,11 +147,19 @@ TruncateContent :: proc(content: string, max: int = MAX_OBSERVATION_LENGTH) -> (
 	if len(content) <= max {
 		return content, false
 	}
+	return cat(CutBytes(content, max), TRUNCATION_MARKER), true
+}
+
+// CutBytes is the longest start of text within max bytes that does not split a character.
+CutBytes :: proc(text: string, max: int) -> string {
+	if len(text) <= max {
+		return text
+	}
 	end := max
-	for end > 0 && !utf8.rune_start(content[end]) {
+	for end > 0 && !utf8.rune_start(text[end]) {
 		end -= 1
 	}
-	return cat(content[:end], TRUNCATION_MARKER), true
+	return text[:end]
 }
 
 // TruncateRunes returns at most max runes, appending "..." when shortened.
@@ -153,14 +180,7 @@ TruncateRunes :: proc(s: string, max: int) -> string {
 // HashNormalized implements the exact-dedupe hash: lowercase, collapse all
 // whitespace runs to one space, SHA-256, lowercase hex.
 HashNormalized :: proc(content: string) -> string {
-	normalized := strings.to_lower(strings.join(strings.fields(content), " "))
-	ctx: sha2.Context_256
-	sha2.init_256(&ctx)
-	sha2.update(&ctx, transmute([]u8)normalized)
-	digest: [32]u8
-	sha2.final(&ctx, digest[:])
-	encoded, _ := hex.encode(digest[:])
-	return string(encoded)
+	return Sha256Hex(strings.to_lower(strings.join(strings.fields(content), " ")))
 }
 
 // NewSyncID returns prefix-<16 lowercase hex chars>.
@@ -209,6 +229,29 @@ HasShortFTSTerm :: proc(query: string) -> bool {
 	return false
 }
 
+// The most an FTS query may be (engram 5cde7fd): 65536 raw bytes, and 768 terms where a short term sends it to the
+// LIKE fallback, below where SQLite was seen to fail (990 terms) with headroom.
+MAX_FTS_QUERY_BYTES :: 65_536
+MAX_FTS_SHORT_TERM_QUERY_TERMS :: 768
+
+// ValidateFTSQueryLength refuses a query over MAX_FTS_QUERY_BYTES with engram's message; "" when it fits.
+ValidateFTSQueryLength :: proc(query: string) -> string {
+	if len(query) > MAX_FTS_QUERY_BYTES {
+		return fmt.tprintf("fts query too large: got %d bytes; maximum is %d bytes; shorten the query and retry", len(query), MAX_FTS_QUERY_BYTES)
+	}
+	return ""
+}
+
+// ValidateShortTermFTSQuery refuses a LIKE-fallback query of more than MAX_FTS_SHORT_TERM_QUERY_TERMS terms.
+ValidateShortTermFTSQuery :: proc(query: string) -> string {
+	terms := SplitSearchTerms(query)
+	defer delete(terms)
+	if len(terms) > MAX_FTS_SHORT_TERM_QUERY_TERMS {
+		return fmt.tprintf("fts query too large: got %d terms; maximum is %d terms for short-term search; shorten the query and retry", len(terms), MAX_FTS_SHORT_TERM_QUERY_TERMS)
+	}
+	return ""
+}
+
 // EscapeLike escapes a term for a LIKE ... ESCAPE '\' pattern.
 EscapeLike :: proc(term: string) -> string {
 	t, _ := strings.replace_all(term, `\`, `\\`)
@@ -237,13 +280,18 @@ ObservationFingerprint :: proc(
 	return cat("v1:", string(encoded))
 }
 
-// Sha256Hex8 returns the first eight lowercase hex characters of SHA-256.
-Sha256Hex8 :: proc(data: []byte) -> string {
+// Sha256Hex is the SHA-256 of text in lowercase hex.
+Sha256Hex :: proc(text: string) -> string {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, data)
+	sha2.update(&ctx, transmute([]u8)text)
 	digest: [32]u8
 	sha2.final(&ctx, digest[:])
 	encoded, _ := hex.encode(digest[:])
-	return string(encoded[:8])
+	return string(encoded)
+}
+
+// Sha256Hex8 returns the first eight lowercase hex characters of SHA-256.
+Sha256Hex8 :: proc(data: []byte) -> string {
+	return Sha256Hex(string(data))[:8]
 }

@@ -8,7 +8,9 @@ import "core:c"
 import "core:strings"
 
 when ODIN_OS == .Windows {
-	foreign import lib "system:sqlite3"
+	// The SQLite Windows ships (System32\winsqlite3.dll, 3.43 on Windows 10 22H2, with FTS5 and its trigram
+	// tokenizer), through the import library of the Windows SDK.
+	foreign import lib "system:winsqlite3.lib"
 } else {
 	foreign import lib "system:sqlite3"
 }
