@@ -133,21 +133,20 @@ Environment:
   ENGRAM_PROJECT   Process-level project override`)
 }
 
-open_store :: proc() -> (^store.STORE, bool) {
+// open_store opens the store of ENGRAM_DATA_DIR, or ends the command with its error.
+open_store :: proc() -> ^store.STORE {
 	cfg, cfg_err := store.DefaultConfig()
 	if cfg_err != "" {
-		fmt.wprintln(os.to_writer(os.stderr), cfg_err)
-		return nil, false
+		fail(cfg_err)
 	}
 	s, err := store.Open(cfg)
 	if err != "" {
-		fmt.wprintln(os.to_writer(os.stderr), err)
-		return nil, false
+		fail(err)
 	}
-	return s, true
+	return s
 }
 
-fail :: proc(message: string) {
+fail :: proc(message: string) -> ! {
 	fmt.wprintln(os.to_writer(os.stderr), message)
 	os.exit(1)
 }
@@ -181,10 +180,7 @@ run_mcp :: proc(args: []string) {
 		}
 		i += 1
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	mcp.Serve(s, default_project)
 }
@@ -251,10 +247,7 @@ run_save :: proc(args: []string) {
 	title = positionals[0]
 	content = positionals[1]
 
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 
 	project_name := resolve_project(s, project_flag)
@@ -338,10 +331,7 @@ run_search :: proc(args: []string) {
 		fail("search query is required")
 	}
 
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	if !all_projects {
 		opts.project = resolve_project(s, opts.project)
@@ -388,10 +378,7 @@ run_get :: proc(args: []string) {
 	if id == 0 {
 		fail("usage: ctxdb get <observation_id> [--json]")
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	obs, err := store.GetObservation(s, id)
 	if err != "" {
@@ -436,10 +423,7 @@ run_context :: proc(args: []string) {
 	if legacy_project != "" {
 		project_flag = legacy_project
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	project_name := ""
 	if !all_projects {
@@ -479,10 +463,7 @@ run_timeline :: proc(args: []string) {
 	if id == 0 {
 		fail("usage: ctxdb timeline <observation_id> [--before N] [--after N]")
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	result, err := store.Timeline(s, id, before, after)
 	if err != "" {
@@ -526,10 +507,7 @@ run_stats :: proc(args: []string) {
 			all_projects = true
 		}
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	if !all_projects && project_name == "" {
 		project_name = resolve_project(s, "")
@@ -574,8 +552,7 @@ run_projects :: proc(args: []string) {
 		if from == "" || to == "" {
 			fail("usage: ctxdb projects merge --from A,B --to CANONICAL [--apply]")
 		}
-		s, ok := open_store()
-		if !ok { return }
+		s := open_store()
 		defer store.Close(s)
 		sources := strings.split(from, ",")
 		defer delete(sources)
@@ -595,8 +572,7 @@ run_projects :: proc(args: []string) {
 		for arg in args[1:] {
 			if arg == "--dry-run" { dry_run = true }
 		}
-		s, ok := open_store()
-		if !ok { return }
+		s := open_store()
 		defer store.Close(s)
 		projects, err := store.ListProjectsWithStats(s)
 		if err != "" { fail(err) }
@@ -632,10 +608,7 @@ run_projects :: proc(args: []string) {
 			i += 1
 		}
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	projects, err := store.ListProjectsWithStats(s, org)
 	if err != "" {
@@ -664,8 +637,7 @@ run_tui :: proc(args: []string) {
 			i += 1
 		}
 	}
-	s, ok := open_store()
-	if !ok { return }
+	s := open_store()
 	defer store.Close(s)
 	project_name := resolve_project(s, project_flag)
 	if err := tui.Run(s, project_name); err != "" {
@@ -692,8 +664,7 @@ run_sync :: proc(args: []string) {
 			if i + 1 < len(args) { dir = args[i + 1]; i += 1 }
 		}
 	}
-	s, ok := open_store()
-	if !ok { return }
+	s := open_store()
 	defer store.Close(s)
 	switch mode {
 	case "import":
@@ -733,10 +704,7 @@ run_serve :: proc(args: []string) {
 	if env := os.get_env_alloc("ENGRAM_PORT", context.allocator); strings.trim_space(env) != "" {
 		port = parse_int(strings.trim_space(env), port)
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	if err := server.Serve(s, port, default_project); err != "" {
 		fail(err)
@@ -762,10 +730,7 @@ run_export :: proc(args: []string) {
 			}
 		}
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	if !all_projects && project_flag == "" {
 		project_flag = resolve_project(s, "")
@@ -802,10 +767,7 @@ run_import :: proc(args: []string) {
 	if err := json.unmarshal(data, &export); err != nil {
 		fail("invalid export JSON")
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	result, err := store.Import(s, export)
 	if err != "" {
@@ -819,10 +781,7 @@ run_conflicts :: proc(args: []string) {
 		fail("usage: ctxdb conflicts list|show|stats|scan|judge|compare")
 	}
 	action := args[0]
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	switch action {
 	case "list":
@@ -1056,10 +1015,7 @@ run_obsidian_export :: proc(args: []string) {
 	if watch && interval < time.Minute {
 		fail("--interval must be at least 1m")
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	if !all_projects && project_flag == "" {
 		project_flag = resolve_project(s, "")
@@ -1128,16 +1084,14 @@ run_delete :: proc(args: []string) {
 		switch args[0] {
 		case "session":
 			if len(args) < 2 { fail("usage: ctxdb delete session <id>") }
-			s, ok := open_store()
-			if !ok { return }
+			s := open_store()
 			defer store.Close(s)
 			if err := store.DeleteSession(s, args[1]); err != "" { fail(err) }
 			fmt.println(cat("Session deleted: ", args[1]))
 			return
 		case "prompt":
 			if len(args) < 2 { fail("usage: ctxdb delete prompt <id>") }
-			s, ok := open_store()
-			if !ok { return }
+			s := open_store()
 			defer store.Close(s)
 			if err := store.DeletePrompt(s, i64(parse_int(args[1], 0))); err != "" { fail(err) }
 			fmt.println(cat("Prompt deleted: ", args[1]))
@@ -1148,8 +1102,7 @@ run_delete :: proc(args: []string) {
 			for arg in args[2:] {
 				if arg == "--hard" { hard = true }
 			}
-			s, ok := open_store()
-			if !ok { return }
+			s := open_store()
 			defer store.Close(s)
 			result, err := store.DeleteProject(s, args[1], hard)
 			if err != "" { fail(err) }
@@ -1170,10 +1123,7 @@ run_delete :: proc(args: []string) {
 	if id == 0 {
 		fail("usage: ctxdb delete <observation_id> [--hard]")
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	if err := store.DeleteObservation(s, id, hard); err != "" {
 		fail(err)
@@ -1191,10 +1141,7 @@ run_session :: proc(args: []string) {
 	}
 	action := args[0]
 	session_id := args[1]
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	switch action {
 	case "start":
@@ -1267,10 +1214,7 @@ run_prompt :: proc(args: []string) {
 	if len(args) < 2 {
 		fail("usage: ctxdb prompt save|search ...")
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	switch args[0] {
 	case "save":
@@ -1452,10 +1396,7 @@ run_doctor :: proc(args: []string) {
 			as_json = true
 		}
 	}
-	s, ok := open_store()
-	if !ok {
-		return
-	}
+	s := open_store()
 	defer store.Close(s)
 	stats, err := store.GetStats(s)
 	if err != "" {

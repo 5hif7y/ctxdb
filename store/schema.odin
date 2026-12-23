@@ -260,16 +260,22 @@ CREATE TABLE IF NOT EXISTS sync_enrolled_projects (
 );
 
 CREATE TABLE IF NOT EXISTS sync_apply_deferred (
-	seq INTEGER PRIMARY KEY AUTOINCREMENT,
-	entity TEXT NOT NULL,
-	entity_key TEXT NOT NULL,
-	op TEXT NOT NULL,
-	payload TEXT NOT NULL,
-	error TEXT,
-	apply_status TEXT NOT NULL DEFAULT 'pending',
-	attempts INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL DEFAULT (datetime('now')),
-	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+	sync_id           TEXT    PRIMARY KEY,
+	entity            TEXT    NOT NULL,
+	payload           TEXT    NOT NULL,
+	target_key        TEXT    NOT NULL DEFAULT '',
+	remote_seq        INTEGER NOT NULL DEFAULT 0,
+	entity_key        TEXT    NOT NULL DEFAULT '',
+	op                TEXT    NOT NULL DEFAULT '',
+	reason_code       TEXT    NOT NULL DEFAULT '',
+	project           TEXT    NOT NULL DEFAULT '',
+	scope_class       TEXT    NOT NULL DEFAULT 'legacy_unscoped',
+	apply_status      TEXT    NOT NULL DEFAULT 'deferred',
+	retry_count       INTEGER NOT NULL DEFAULT 0,
+	payload_sync_id   TEXT    NOT NULL DEFAULT '',
+	last_error        TEXT,
+	last_attempted_at TEXT,
+	first_seen_at     TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS observation_save_operations (
@@ -322,16 +328,106 @@ CREATE TRIGGER IF NOT EXISTS prompt_fts_update_insert AFTER UPDATE ON user_promp
 END;
 `
 
+// What the indexes need exists by now on every store, old ones included. engram creates the same ones.
+SCHEMA_INDEXES :: `
+CREATE INDEX IF NOT EXISTS idx_obs_scope ON observations(scope);
+CREATE INDEX IF NOT EXISTS idx_obs_org ON observations(org);
+CREATE INDEX IF NOT EXISTS idx_obs_sync_id ON observations(sync_id);
+CREATE INDEX IF NOT EXISTS idx_obs_project_lower ON observations(LOWER(project));
+CREATE INDEX IF NOT EXISTS idx_sessions_project_lower ON sessions(LOWER(project));
+CREATE INDEX IF NOT EXISTS idx_prompts_project_lower ON user_prompts(LOWER(project));
+CREATE INDEX IF NOT EXISTS idx_obs_topic ON observations(topic_key, project, scope, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_obs_deleted ON observations(deleted_at);
+CREATE INDEX IF NOT EXISTS idx_obs_dedupe ON observations(normalized_hash, project, scope, type, title, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_prompts_sync_id ON user_prompts(sync_id);
+CREATE INDEX IF NOT EXISTS idx_prompt_tombstones_project ON prompt_tombstones(project, deleted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_prompt_tombstones_inbox ON prompt_tombstones(session_id, source_inbox_id) WHERE source_inbox_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_delete_tombstones_project ON sync_delete_tombstones(project, deleted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memrel_status_created ON memory_relations(judgment_status, created_at DESC);
+`
+
+// A prompt is captured once per session and inbox id. A store that already holds the same pair twice keeps every
+// prompt; only the later ones lose the inbox id, without which neither ctxdb nor engram could create the index.
+PROMPT_INBOX_INDEX :: `CREATE UNIQUE INDEX IF NOT EXISTS idx_prompts_source_inbox ON user_prompts(session_id, source_inbox_id) WHERE source_inbox_id IS NOT NULL`
+PROMPT_INBOX_DEDUPE :: `
+UPDATE user_prompts SET source_inbox_id = NULL
+WHERE source_inbox_id IS NOT NULL AND id > (
+	SELECT MIN(first.id) FROM user_prompts first
+	WHERE first.session_id = user_prompts.session_id AND first.source_inbox_id = user_prompts.source_inbox_id)`
+
+// engram's schemaVersion, in PRAGMA user_version.
+SCHEMA_VERSION :: 1
+
+// migrate brings the store to today's schema (engram runStartupMigrations). The caller holds the migration lock. A
+// store stamped by a newer engram is used as it is, without a write to its schema.
 migrate :: proc(s: ^STORE) -> string {
+	version, verr := user_version(s)
+	if verr != "" {
+		return cat("engram: read user_version: ", verr)
+	}
+	if version > SCHEMA_VERSION {
+		fmt.eprintfln("[store] database schema version %d is newer than this binary's %d — skipping migrations (upgrade ctxdb to manage this database)", version, SCHEMA_VERSION)
+		return ""
+	}
+	if err := migrate_schema(s, version < SCHEMA_VERSION); err != "" {
+		return cat("engram: migration: ", err)
+	}
+	if version < SCHEMA_VERSION {
+		if err := sqlite.exec(s.db, fmt.tprintf("PRAGMA user_version = %d", SCHEMA_VERSION)); err != "" {
+			return cat("engram: set user_version: ", err)
+		}
+	}
+	return ""
+}
+
+user_version :: proc(s: ^STORE) -> (int, string) {
+	stmt, err := sqlite.prepare(s.db, "PRAGMA user_version")
+	if err != "" {
+		return 0, err
+	}
+	defer sqlite.finalize(&stmt)
+	has, serr := sqlite.step(&stmt)
+	if serr != "" || !has {
+		return 0, serr
+	}
+	return int(sqlite.column_int(&stmt, 0)), ""
+}
+
+// The additive steps run at every open and cost little when there is nothing to do; unstamped says the rows were never
+// normalized, which reads the whole observations table.
+@(private)
+migrate_schema :: proc(s: ^STORE, unstamped: bool) -> string {
+	// Before the schema, which would leave the old shapes in place.
+	if err := migrate_deferred_table(s); err != "" {
+		return err
+	}
+	if err := migrate_sync_chunks_table(s); err != "" {
+		return err
+	}
 	if err := sqlite.exec(s.db, SCHEMA); err != "" {
 		return err
 	}
 	if err := ensure_core_columns(s); err != "" {
 		return err
 	}
-	// Indexed once the column exists on every store, old ones included (engram 820c7ba).
-	if err := sqlite.exec(s.db, "CREATE INDEX IF NOT EXISTS idx_obs_org ON observations(org)"); err != "" {
+	if err := migrate_legacy_observations_table(s); err != "" {
 		return err
+	}
+	if unstamped {
+		if err := normalize_legacy_rows(s); err != "" {
+			return err
+		}
+	}
+	if err := sqlite.exec(s.db, SCHEMA_INDEXES); err != "" {
+		return err
+	}
+	if err := sqlite.exec(s.db, PROMPT_INBOX_INDEX); err != "" {
+		if derr := sqlite.exec(s.db, PROMPT_INBOX_DEDUPE); derr != "" {
+			return derr
+		}
+		if ierr := sqlite.exec(s.db, PROMPT_INBOX_INDEX); ierr != "" {
+			return ierr
+		}
 	}
 	if err := sqlite.exec(s.db, FTS_TRIGGERS); err != "" {
 		return err
@@ -623,6 +719,14 @@ ensure_core_columns :: proc(s: ^STORE) -> string {
 	if err := ensure_column(s, "sync_mutations", "project", "TEXT NOT NULL DEFAULT ''"); err != "" {
 		return err
 	}
+	for name in ([]string{"source_inbox_id", "local_creation_session_id", "local_creation_inbox_id", "local_creation_project"}) {
+		if err := ensure_column(s, "prompt_tombstones", name, "TEXT"); err != "" {
+			return err
+		}
+	}
+	if err := ensure_column(s, "sync_delete_tombstones", "last_remote_mutation_seq", "INTEGER"); err != "" {
+		return err
+	}
 	if err := ensure_column(s, "sync_delete_tombstones", "superseded_by_sync_id", "TEXT"); err != "" {
 		return err
 	}
@@ -655,7 +759,7 @@ table_has_column :: proc(s: ^STORE, table: string, column: string) -> bool {
 	}
 }
 
-// table_exists is used by diagnostics and by the incremental port's tests.
+// table_exists is used by migrations and diagnostics.
 table_exists :: proc(s: ^STORE, name: string) -> bool {
 	stmt, err := sqlite.prepare(s.db, "SELECT 1 FROM sqlite_master WHERE name = ? LIMIT 1")
 	if err != "" {

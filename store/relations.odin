@@ -478,7 +478,7 @@ RelationStats :: proc(s: ^STORE, project: string) -> (Relation_Stats, string) {
 		stats.by_relation[relation] = stats.by_relation[relation] + count
 		stats.by_judgment_status[status] = stats.by_judgment_status[status] + count
 	}
-	stats.deferred = count_table(s, "sync_apply_deferred", "apply_status = 'pending'")
+	stats.deferred = count_table(s, "sync_apply_deferred", "apply_status = 'deferred'")
 	stats.dead = count_table(s, "sync_apply_deferred", "apply_status = 'dead'")
 	return stats, ""
 }

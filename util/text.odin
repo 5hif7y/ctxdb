@@ -154,14 +154,7 @@ TruncateRunes :: proc(s: string, max: int) -> string {
 // HashNormalized implements the exact-dedupe hash: lowercase, collapse all
 // whitespace runs to one space, SHA-256, lowercase hex.
 HashNormalized :: proc(content: string) -> string {
-	normalized := strings.to_lower(strings.join(strings.fields(content), " "))
-	ctx: sha2.Context_256
-	sha2.init_256(&ctx)
-	sha2.update(&ctx, transmute([]u8)normalized)
-	digest: [32]u8
-	sha2.final(&ctx, digest[:])
-	encoded, _ := hex.encode(digest[:])
-	return string(encoded)
+	return Sha256Hex(strings.to_lower(strings.join(strings.fields(content), " ")))
 }
 
 // NewSyncID returns prefix-<16 lowercase hex chars>.
@@ -261,13 +254,18 @@ ObservationFingerprint :: proc(
 	return cat("v1:", string(encoded))
 }
 
-// Sha256Hex8 returns the first eight lowercase hex characters of SHA-256.
-Sha256Hex8 :: proc(data: []byte) -> string {
+// Sha256Hex is the SHA-256 of text in lowercase hex.
+Sha256Hex :: proc(text: string) -> string {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, data)
+	sha2.update(&ctx, transmute([]u8)text)
 	digest: [32]u8
 	sha2.final(&ctx, digest[:])
 	encoded, _ := hex.encode(digest[:])
-	return string(encoded[:8])
+	return string(encoded)
+}
+
+// Sha256Hex8 returns the first eight lowercase hex characters of SHA-256.
+Sha256Hex8 :: proc(data: []byte) -> string {
+	return Sha256Hex(string(data))[:8]
 }

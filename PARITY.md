@@ -103,8 +103,8 @@ the same store, fixed where they are wrong, not extended to engram's wire shapes
 | # | Task | Done here | Not applicable |
 |---|---|---|---|
 | 1 | MCP argument contracts | [x] all of it | |
-| 2 | FTS and migration safety | [x] tokenizer, FTS rebuild; [ ] `PRAGMA user_version`, `.migrate.lock` | |
-| 3 | Old engram.db upgrades | [ ] legacy observations table, `sync_chunks`, `sync_apply_deferred` in engram's shape (ctxdb's own could not be opened by engram), row normalization, indexes, Unicode topic identity | |
+| 2 | FTS and migration safety | [x] tokenizer, FTS rebuild, `PRAGMA user_version`, `.migrate.lock` | |
+| 3 | Old engram.db upgrades | [x] legacy observations table, `sync_chunks`, `sync_apply_deferred` in engram's shape (ctxdb's own could not be opened by engram), row normalization, indexes, Unicode topic identity | |
 | 4 | Project envelope and errors | [ ] the save's full result (`save --json`, `mem_save`), `projects current`, the candidates of an ambiguous directory | envelope on every MCP tool, `recovery_token`, `project_choice_reason` |
 | 5 | Project detection | [ ] NFC, lowercase remotes, worktrees, noise directories, config name checks, an existing repository binding is honored | creating the binding, the collision advisory that needs it |
 | 6 | Doctor | [ ] the seven local checks, `--project`, `--check`, `repair --plan/--dry-run/--apply` with a backup | cloud journal and sync target checks, ambiguous runtime sessions |

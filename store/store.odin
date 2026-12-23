@@ -72,6 +72,13 @@ Open :: proc(cfg: Config) -> (^STORE, string) {
 	}
 	db_path, _ := filepath.join({cfg.data_dir, DB_FILENAME})
 
+	// Held until the store is ready, so that two first starts neither race the switch to WAL nor migrate twice.
+	lock, lock_err := acquire_migration_lock(cfg.data_dir)
+	if lock_err != "" {
+		return nil, lock_err
+	}
+	defer release_migration_lock(lock)
+
 	db := new(sqlite.DB)
 	opened, err := sqlite.open(db_path)
 	if err != "" {

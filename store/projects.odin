@@ -291,10 +291,21 @@ SuggestTopicKey :: proc(typ, title, content: string) -> string {
 	if segment == "" || segment == family {
 		segment = "general"
 	}
-	if len(segment) > 120 - len(family) - 1 {
-		segment = segment[:120 - len(family) - 1]
+	return cat(family, "/", append_unicode_topic_identity(segment, segment_source, 120 - len(family) - 1))
+}
+
+// A segment keeps only ASCII letters and digits, so two sources in another script could end up as the same key: a hash
+// of the source tells them apart (engram appendUnicodeTopicIdentity). An ASCII source keeps its plain segment.
+append_unicode_topic_identity :: proc(segment, source: string, max_len: int) -> string {
+	for r in source {
+		if r <= 0x7f {
+			continue
+		}
+		suffix := cat("-u-", util.Sha256Hex(source)[:12])
+		limit := min(max_len, 100) - len(suffix)
+		return cat(segment[:min(len(segment), limit)], suffix)
 	}
-	return cat(family, "/", segment)
+	return segment
 }
 
 infer_topic_family :: proc(typ, title, content: string) -> string {
