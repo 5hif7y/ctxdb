@@ -1,5 +1,6 @@
 package store
 
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -24,28 +25,40 @@ DATA_DIR_ENV :: "ENGRAM_DATA_DIR"
 DB_FILENAME :: "engram.db"
 
 DefaultConfig :: proc() -> (Config, string) {
-	data_dir := ""
-	if raw := os.get_env_alloc(DATA_DIR_ENV, context.allocator); strings.trim_space(raw) != "" {
-		dir := strings.trim_space(raw)
-		if !filepath.is_abs(dir) {
-			return {}, "engram: ENGRAM_DATA_DIR must be an absolute path"
+	dir := strings.trim_space(os.get_env_alloc(DATA_DIR_ENV, context.allocator))
+	if dir == "" {
+		home := home_directory()
+		if home == "" {
+			return {}, "engram: cannot determine the home directory; set ENGRAM_DATA_DIR"
 		}
-		data_dir = dir
-	} else {
-		home, err := os.user_home_dir(context.allocator)
-		if err != nil {
-			return {}, "engram: determine home directory"
-		}
-		defer delete(home)
-		data_dir, _ = filepath.join({home, ".engram"})
+		dir, _ = filepath.join({home, ".engram"})
 	}
-	return Config{
-		data_dir = data_dir,
-		max_observation_length = DEFAULT_MAX_OBSERVATION_LENGTH,
-		max_context_results = DEFAULT_MAX_CONTEXT_RESULTS,
-		max_search_results = DEFAULT_MAX_SEARCH_RESULTS,
-		dedupe_window_minutes = DEFAULT_DEDUPE_WINDOW_MINUTES,
-	}, ""
+	if !filepath.is_abs(dir) {
+		return {}, fmt.aprintf("engram: ENGRAM_DATA_DIR must be an absolute path, got %q", dir)
+	}
+	return FallbackConfig(dir), ""
+}
+
+// USERPROFILE first on Windows, as Go's os.UserHomeDir, so that ctxdb and engram find the same store; then the
+// system's own answer; then what engram's resolveHomeFallback tries for a process started without its environment.
+@(private = "file")
+home_directory :: proc() -> string {
+	when ODIN_OS == .Windows {
+		if home := os.get_env_alloc("USERPROFILE", context.allocator); home != "" {
+			return home
+		}
+	}
+	if home, err := os.user_home_dir(context.allocator); err == nil && home != "" {
+		return home
+	}
+	if home := os.get_env_alloc("HOME", context.allocator); home != "" {
+		return home
+	}
+	// C:\Users\<user>\AppData\Local
+	if local := os.get_env_alloc("LOCALAPPDATA", context.allocator); local != "" {
+		return filepath.dir(filepath.dir(local))
+	}
+	return ""
 }
 
 FallbackConfig :: proc(data_dir: string) -> Config {
@@ -91,6 +104,15 @@ Open :: proc(cfg: Config) -> (^STORE, string) {
 	s.db = db
 	s.cfg = cfg
 	s.path = strings.clone(db_path)
+
+	// SQLite's temporary files (sorts, index builds) go under the store, on its disk, as engram's do on Windows.
+	when ODIN_OS == .Windows {
+		temp_dir, _ := filepath.join({cfg.data_dir, "tmp", "sqlite"}, context.temp_allocator)
+		if os.is_dir(temp_dir) || os.make_directory_all(temp_dir) == nil {
+			quoted, _ := strings.replace_all(temp_dir, "'", "''", context.temp_allocator)
+			_ = sqlite.exec(db, fmt.tprintf("PRAGMA temp_store_directory='%s'", quoted))
+		}
+	}
 
 	// Pragmas are safe on existing stores and are required for concurrent
 	// CLI/MCP/server access. SQLite returns a row for journal_mode.

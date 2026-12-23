@@ -24,7 +24,7 @@ cat :: proc(parts: ..string) -> string {
 }
 
 SERVER_NAME :: "ctxdb"
-SERVER_VERSION :: "0.1.0"
+SERVER_VERSION :: util.VERSION
 PROTOCOL_VERSION :: "2025-06-18"
 
 RPC_Request :: struct {

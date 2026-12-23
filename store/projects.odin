@@ -7,7 +7,7 @@ import "../sqlite"
 import "../util"
 
 GetStats :: proc(s: ^STORE) -> (Stats, string) {
-	return stats_for_project(s, "")
+	return GetStatsScope(s, "")
 }
 
 GetStatsProject :: proc(s: ^STORE, project_arg: string) -> (Stats, string) {
@@ -15,10 +15,11 @@ GetStatsProject :: proc(s: ^STORE, project_arg: string) -> (Stats, string) {
 	if strings.trim_space(project_name) == "" {
 		return {}, ERR_PROJECT_REQUIRED
 	}
-	return stats_for_project(s, project_name)
+	return GetStatsScope(s, project_name)
 }
 
-stats_for_project :: proc(s: ^STORE, project_name: string) -> (Stats, string) {
+// GetStatsScope counts one project, or the whole store with "".
+GetStatsScope :: proc(s: ^STORE, project_name: string) -> (Stats, string) {
 	stats: Stats
 	sessions_sql := "SELECT COUNT(*) FROM sessions"
 	if project_name != "" {

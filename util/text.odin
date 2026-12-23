@@ -9,21 +9,20 @@ import "core:fmt"
 import "core:strings"
 import "core:unicode/utf8"
 
+// ctxdb's version, in the CLI, the MCP handshake and the HTTP API.
+VERSION :: "0.2.0"
+
 cat :: proc(parts: ..string) -> string {
 	return strings.concatenate(parts)
 }
 
-// NormalizeProject applies Engram's canonical project-name normalization:
-// trim, Unicode lowercase, collapse consecutive '-' and '_'.
-//
-// NFC normalization is intentionally not implemented in phase 1 (Odin's
-// standard library does not ship Unicode normalization tables). The function
-// still handles the common ASCII cases and preserves non-ASCII code points.
+// NormalizeProject applies Engram's canonical project-name normalization (CanonicalizeProjectName): NFC, lowercase,
+// trim, NFC again, and single '-' and '_'.
 NormalizeProject :: proc(project: string) -> (normalized: string, warning: string) {
 	if project == "" {
 		return "", ""
 	}
-	n := strings.to_lower(strings.trim_space(project))
+	n := NFC(strings.trim_space(strings.to_lower(NFC(project))))
 	for strings.contains(n, "--") {
 		n, _ = strings.replace_all(n, "--", "-")
 	}
@@ -34,6 +33,25 @@ NormalizeProject :: proc(project: string) -> (normalized: string, warning: strin
 		return n, ""
 	}
 	return n, cat("project name normalized: ", project, " -> ", n)
+}
+
+// ValidateProjectName is engram's normalizeProjectName: the canonical form of a name someone gave, or why it is not
+// one: blank, a path, or with control characters.
+ValidateProjectName :: proc(name: string) -> (normalized: string, reason: string) {
+	trimmed := strings.trim_space(name)
+	if trimmed == "" {
+		return "", "project is required"
+	}
+	if strings.contains_any(trimmed, `/\`) {
+		return "", "project must be a name, not a path"
+	}
+	for r in trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", "project contains control characters"
+		}
+	}
+	normalized, _ = NormalizeProject(trimmed)
+	return normalized, ""
 }
 
 NormalizeScope :: proc(scope: string) -> string {

@@ -426,11 +426,11 @@ def main() -> int:
         sync_dir = Path(tempfile.mkdtemp(prefix="ctxdb-sync-"))
         sync_target = Path(tempfile.mkdtemp(prefix="ctxdb-sync-target-"))
         try:
-            out = run(binary, data_dir, "sync", "--dir", str(sync_dir), "--all")
+            out = run(binary, data_dir, "sync", "--dir", str(sync_dir), "--all", "--json")
             exported = json.loads(out)
             assert exported["chunk_id"], exported
             assert list(sync_dir.rglob("*.jsonl.gz"))
-            status = json.loads(run(binary, data_dir, "sync", "--status", "--dir", str(sync_dir)))
+            status = json.loads(run(binary, data_dir, "sync", "--status", "--json", "--dir", str(sync_dir)))
             assert status["manifest_chunks"] >= 1
             run(binary, sync_target, "sync", "--import", "--dir", str(sync_dir))
             with sqlite3.connect(sync_target / "engram.db") as db:
@@ -466,7 +466,7 @@ def main() -> int:
             assert "Found 1 memories" in found.stdout and " | org: acme" in found.stdout, found.stdout
             listed = ctx("projects", "list", "--org", "acme")
             assert "Projects (1) — org: acme" in listed.stdout, listed.stdout
-            assert "No projects yet." in ctx("projects", "list", "--org", "nobody").stdout
+            assert "No projects found." in ctx("projects", "list", "--org", "nobody").stdout
             # The config's org, when --org is not given, however the project resolves.
             repo = Path(tempfile.mkdtemp(prefix="ctxdb-orgrepo-"))
             try:

@@ -21,7 +21,7 @@ cat :: proc(parts: ..string) -> string {
 	return strings.concatenate(parts)
 }
 
-VERSION :: "0.1.0"
+VERSION :: util.VERSION
 DEFAULT_PORT :: 7437
 
 Request :: struct {

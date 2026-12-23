@@ -106,14 +106,14 @@ the same store, fixed where they are wrong, not extended to engram's wire shapes
 | 2 | FTS and migration safety | [x] tokenizer, FTS rebuild, `PRAGMA user_version`, `.migrate.lock` | |
 | 3 | Old engram.db upgrades | [x] legacy observations table, `sync_chunks`, `sync_apply_deferred` in engram's shape (ctxdb's own could not be opened by engram), row normalization, indexes, Unicode topic identity | |
 | 4 | Project envelope and errors | [ ] the save's full result (`save --json`, `mem_save`), `projects current`, the candidates of an ambiguous directory | envelope on every MCP tool, `recovery_token`, `project_choice_reason` |
-| 5 | Project detection | [ ] NFC, lowercase remotes, worktrees, noise directories, config name checks, an existing repository binding is honored | creating the binding, the collision advisory that needs it |
+| 5 | Project detection | [x] NFC, lowercase remotes, worktrees, noise directories, config name checks, an existing repository binding is honored | creating the binding, the collision advisory that needs it |
 | 6 | Doctor | [ ] the seven local checks, `--project`, `--check`, `repair --plan/--dry-run/--apply` with a backup | cloud journal and sync target checks, ambiguous runtime sessions |
 | 7 | Context and search | [ ] `context` limits, `--compact`, `--older-history`, pinned cap; `search` compact, relation annotations, personal scope; `get --history` | |
 | 8 | Fingerprints | [ ] consolidation v2, replay over the project as requested | |
-| 9 | Windows CLI | [ ] all of it | |
+| 9 | Windows CLI | [x] `init` by the directory's real name, the port given over `ENGRAM_PORT`, unknown arguments rejected, SQLite's temporary files under the store, the home fallback, exit 1 without arguments; a relative `ENGRAM_DATA_DIR` stays an error, as in engram today | |
 | 10 | Conflict scan | [ ] cursor, since, all, concurrency, timeout, confirmation | `conflicts deferred`, `conflicts prune` |
 | 11 | Local git sync | [ ] incremental chunks, ownership, mutations, review clears | |
-| 12 | Local lifecycle | [ ] `projects merge` explicit, `consolidate`, `prune --paths-only`, `rescue-ownership` | hooks, daemon verbs, managed runtime, MCP profiles, `test`, `protocol-mode`, `instance-id`, `projects alias` |
+| 12 | Local lifecycle | [x] `projects merge` explicit, `consolidate`, `prune --paths-only`, `rescue-ownership` | hooks, daemon verbs, managed runtime, MCP profiles, `test`, `protocol-mode`, `instance-id`, `projects alias` |
 | 13 | Small fixes | [ ] HTTP bugs, passive capture, prompt limit, timestamps, text output, TUI, relation export | HTTP response shapes and the remaining routes |
 
 Already matching: the 15-minute dedupe window, topic upsert, 50,000-byte truncation and its marker, `<private>`
