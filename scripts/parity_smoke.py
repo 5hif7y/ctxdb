@@ -553,6 +553,20 @@ def search_forms(box: Box):
 
 
 @test
+def short_words_rank(box: Box):
+    # The best match is the oldest, so an order by date would put it last.
+    box.run("save", "Group commit", "commit en grupo con un solo fsync; el commit en grupo ahorra fsync", "--project", "p")
+    box.run("save", "Commit queue", "la cola usa prioridad para cada commit " + "abc " * 60, "--project", "p")
+    box.run("save", "Unrelated", "un texto en otra parte de la casa", "--project", "p")
+    titles = lambda *args: [line.split(") ", 1)[1] for line in box.run("search", *args, "--project", "p", "--compact").splitlines() if line.strip()]
+    assert titles("commit en grupo", "--match", "any") == ["Group commit", "Commit queue"], titles("commit en grupo", "--match", "any")
+    # Every word must match, the short ones too: "en" is in the first only.
+    assert titles("commit en") == ["Group commit"], titles("commit en")
+    # With nothing but short words there is no index to rank by: newest first.
+    assert titles("en un") == ["Unrelated", "Group commit"], titles("en un")
+
+
+@test
 def context_limits(box: Box):
     import datetime
     for i in range(30):

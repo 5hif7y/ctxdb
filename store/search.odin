@@ -2,6 +2,7 @@ package store
 
 import "core:fmt"
 import "core:strings"
+import "core:unicode/utf8"
 
 import "../sqlite"
 import "../util"
@@ -134,7 +135,12 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 		}
 	}
 
-	if util.HasShortFTSTerm(query) {
+	// A word of one or two letters cannot be looked up in the trigram index. With only such words the search is the
+	// LIKE fallback, newest first; with a longer one among them the index finds and ranks by the longer ones.
+	long, short := split_by_length(query)
+	defer delete(long)
+	defer delete(short)
+	if len(long) == 0 && len(short) > 0 {
 		like_results, lerr := search_like(s, query, opts, project_name, limit)
 		if lerr != "" {
 			delete(results)
@@ -153,7 +159,7 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 		return exact_slice(results), ""
 	}
 
-	fts_results, ferr := search_fts(s, query, opts, project_name, limit)
+	fts_results, ferr := search_fts(s, query, long[:], short[:], opts, project_name, limit)
 	if ferr != "" {
 		delete(results)
 		return nil, ferr
@@ -174,15 +180,30 @@ Search :: proc(s: ^STORE, query: string, opts: SearchOptions) -> ([]SearchResult
 	return exact_slice(results), ""
 }
 
-search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: string, limit: int) -> ([]SearchResult, string) {
-	fts_query := util.SanitizeFTS(query)
+// split_by_length parts the words of a query in those the trigram index holds and those too short for it.
+split_by_length :: proc(query: string) -> (long, short: [dynamic]string) {
+	terms := util.SplitSearchTerms(query)
+	defer delete(terms)
+	for term in terms {
+		if utf8.rune_count_in_string(term) < 3 {
+			append(&short, term)
+		} else {
+			append(&long, term)
+		}
+	}
+	return
+}
+
+// search_fts ranks by the words of `long`. The ones of `short` narrow it where every word must match; under "any"
+// they are left out, since nearly every text has them.
+search_fts :: proc(s: ^STORE, query: string, long, short: []string, opts: SearchOptions, project_name: string, limit: int) -> ([]SearchResult, string) {
+	fts_query := len(short) > 0 ? util.SanitizeFTS(strings.join(long, " ", context.temp_allocator)) : util.SanitizeFTS(query)
+	narrow := opts.match_mode == "any" ? nil : short
 	if opts.match_mode == "any" {
 		// "any" drops the implicit AND by joining quoted terms with OR.
-		terms := util.SplitSearchTerms(query)
-		defer delete(terms)
-		quoted := make([dynamic]string, 0, len(terms))
+		quoted := make([dynamic]string, 0, len(long))
 		defer delete(quoted)
-		for term in terms {
+		for term in long {
 			escaped, _ := strings.replace_all(term, `"`, `""`)
 			append(&quoted, cat(`"`, escaped, `"`))
 		}
@@ -207,6 +228,9 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 		FROM observations_fts fts
 		CROSS JOIN observations o ON o.id = fts.rowid
 		WHERE observations_fts MATCH ? AND o.deleted_at IS NULL`)
+	for _ in narrow {
+		sql = cat(sql, " AND ", LIKE_ANY_COLUMN)
+	}
 	if opts.type != "" {
 		sql = cat(sql, " AND o.type = ?")
 	}
@@ -229,6 +253,13 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	idx := 1
 	_ = sqlite.bind_text(&stmt, idx, fts_query)
 	idx += 1
+	for term in narrow {
+		pattern := cat("%", util.EscapeLike(term), "%")
+		for _ in 0 ..< 6 {
+			_ = sqlite.bind_text(&stmt, idx, pattern)
+			idx += 1
+		}
+	}
 	if opts.type != "" {
 		_ = sqlite.bind_text(&stmt, idx, opts.type)
 		idx += 1
@@ -249,6 +280,9 @@ search_fts :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: 
 	return collect_search(&stmt)
 }
 
+// LIKE_ANY_COLUMN matches one word, bound six times, in any of the columns the index holds.
+LIKE_ANY_COLUMN :: `(o.title LIKE ? ESCAPE '\' OR o.content LIKE ? ESCAPE '\' OR o.tool_name LIKE ? ESCAPE '\' OR o.type LIKE ? ESCAPE '\' OR o.project LIKE ? ESCAPE '\' OR o.topic_key LIKE ? ESCAPE '\')`
+
 search_like :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name: string, limit: int) -> ([]SearchResult, string) {
 	terms := util.SplitSearchTerms(query)
 	defer delete(terms)
@@ -264,7 +298,7 @@ search_like :: proc(s: ^STORE, query: string, opts: SearchOptions, project_name:
 		if i > 0 {
 			sql = cat(sql, joiner)
 		}
-		sql = cat(sql, `(o.title LIKE ? ESCAPE '\' OR o.content LIKE ? ESCAPE '\' OR o.tool_name LIKE ? ESCAPE '\' OR o.type LIKE ? ESCAPE '\' OR o.project LIKE ? ESCAPE '\' OR o.topic_key LIKE ? ESCAPE '\')`)
+		sql = cat(sql, LIKE_ANY_COLUMN)
 	}
 	sql = cat(sql, ")")
 	if opts.type != "" {
